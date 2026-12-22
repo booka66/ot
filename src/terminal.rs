@@ -547,58 +547,46 @@ fn rex(machine: &str) -> Command {
 
 /// Where to reach Rex on host `machine`: the tunnel the Rex app holds to it
 /// when it's connected there, else its label. Through the label every call
-/// opens its own ssh tunnel, about 4s to crew; the app's answers in 0.3s.
+/// opens its own ssh tunnel, about 5s to crew; the app's answers in 0.3s.
 fn server(machine: &str) -> String {
     let known = SERVERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(machine).cloned();
-    match known {
-        Some((Some(tunnel), _)) => return tunnel,
-        Some((None, at)) if at.elapsed() < LOOK_AGAIN => return machine.to_string(),
-        _ => {}
+    if let Some(tunnel) = known {
+        return tunnel;
     }
-    let tunnel = app_tunnel(machine);
-    SERVERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(machine.to_string(), (tunnel.clone(), Instant::now()));
-    tunnel.unwrap_or_else(|| machine.to_string())
+    let Some(tunnel) = app_tunnel(machine) else {
+        return machine.to_string();
+    };
+    SERVERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(machine.to_string(), tunnel.clone());
+    tunnel
 }
-
-/// How long ot reaches a host by its label before it looks for the app's tunnel again.
-const LOOK_AGAIN: Duration = Duration::from_secs(60);
 
 /// How Rex starts its error when nothing listens at the address, as when the app let a tunnel go.
 const GONE: &str = "no Rex server is running";
 
-/// Each host's tunnel, or that it had none when ot last looked.
-static SERVERS: Mutex<Option<HashMap<String, (Option<String>, Instant)>>> = Mutex::new(None);
+/// The app's tunnel to each host it was last found connected to.
+static SERVERS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 /// Forgets `machine`'s tunnel once a call through it failed, as the app may
 /// have let it go: whether there was one, so the call is worth one more try.
 fn forget(machine: &str) -> bool {
-    let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
-    servers.as_mut().and_then(|m| m.remove(machine)).is_some_and(|(tunnel, _)| tunnel.is_some())
+    SERVERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|m| m.remove(machine).is_some())
 }
 
-/// The Rex app's tunnel to `machine`'s server: one of the sockets in Rex's
-/// ssh folder, named for no host, so the one serving the same sessions.
+/// The Rex app's tunnel to `machine`'s server, by the process that holds it:
+/// its command names the ssh host, and its socket is in a folder named for it.
 fn app_tunnel(machine: &str) -> Option<String> {
-    let ids = |server: &str, wait: &str| -> HashSet<String> {
-        let Ok(out) = Command::new("rex").args(["-S", server, "--autostart=false", "--timeout", wait, "ls", "--json"]).stdin(Stdio::null()).stderr(Stdio::null()).output() else {
-            return HashSet::new();
-        };
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-        v["sessions"].as_array().into_iter().flatten().filter_map(|s| s["session_id"].as_str().map(String::from)).collect()
-    };
-    let dir = std::path::Path::new(&std::env::var("HOME").ok()?).join("Library/Application Support/rex/ssh");
-    let sockets: Vec<String> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "sock") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("askpass")))
-        .map(|p| format!("unix://{}", p.display()))
-        .collect();
-    if sockets.is_empty() {
-        return None;
-    }
-    let theirs = ids(machine, "15s");
-    sockets.into_iter().find(|s| !ids(s, "2s").is_disjoint(&theirs) && !theirs.is_empty())
+    let ssh = ssh_target(machine)?;
+    let ps = Command::new("ps").args(["-axww", "-o", "pid=,command="]).output().ok()?;
+    let pid = tunnel_pid(&String::from_utf8_lossy(&ps.stdout), &ssh)?;
+    let dir = std::path::Path::new(&std::env::var("HOME").ok()?).join(format!("Library/Application Support/rex/ssh/p{pid}/ssh"));
+    let socket = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "sock"))?;
+    Some(format!("unix://{}", socket.display()))
+}
+
+/// The process in `ps`'s list that is the Rex app's tunnel to ssh host `ssh`.
+fn tunnel_pid(ps: &str, ssh: &str) -> Option<u32> {
+    let is = format!(" __internal ssh-tunnel ssh://{ssh}");
+    ps.lines().find(|l| l.trim_end().ends_with(&is))?.split_whitespace().next()?.parse().ok()
 }
 
 /// What `c` printed, or Rex's reason it failed.
