@@ -241,12 +241,12 @@ mod tests {
     #[test]
     fn wrap_breaks_after_dashes_and_never_drops_text() {
         assert_eq!(
-            wrap("placeholder-links-calendar-entry", 14),
-            ["placeholder-", "links-", "calendar-entry"]
+            wrap("flag-cleanup-command-palette", 14),
+            ["flag-cleanup-", "command-", "palette"]
         );
         assert_eq!(
-            wrap("Catch references that belong somewhere else", 20),
-            ["Catch references", "that belong", "somewhere else"]
+            wrap("Catch parameters that belong somewhere else", 20),
+            ["Catch parameters", "that belong", "somewhere else"]
         );
         assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(wrap("short", 40), ["short"]);
@@ -272,7 +272,7 @@ mod tests {
         };
         assert_eq!(
             corners(vec![Line::raw("cc on !102:"), Line::raw("k")]),
-            corners(vec![Line::raw("cc on !102:"), Line::raw("maggie@acme.com alex@acme.com sam@acme.com")]),
+            corners(vec![Line::raw("cc on !102:"), Line::raw("kim@team.example alex@team.example sam@team.example")]),
         );
     }
 

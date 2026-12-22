@@ -13,12 +13,9 @@ pub enum Write {
         iid: u64,
         head: String,
     },
+    /// Merged by GitLab once what it waits on is done: the pipeline,
+    /// approvals, its turn on the merge train. With nothing left, now.
     Merge {
-        iid: u64,
-        head: String,
-    },
-    /// Merged by GitLab once what it waits on is done: the pipeline, approvals.
-    AutoMerge {
         iid: u64,
         head: String,
     },
@@ -157,8 +154,9 @@ pub fn call(project: &str, w: &Write) -> Call {
     let mr = |iid: &u64| mr_path(project, *iid);
     match w {
         Write::Approve { iid, head } => rest(Post, mr(iid) + "/approve", json!({ "sha": head })),
-        Write::Merge { iid, head } => rest(Put, mr(iid) + "/merge", json!({ "sha": head })),
-        Write::AutoMerge { iid, head } => rest(
+        // Always auto_merge: a project that enforces merge trains answers a
+        // plain merge with 405, and one without them merges at once anyway.
+        Write::Merge { iid, head } => rest(
             Put,
             mr(iid) + "/merge",
             json!({ "sha": head, "auto_merge": true }),
@@ -297,7 +295,7 @@ mod tests {
         assert_eq!(
             rest(call(
                 p,
-                &Write::AutoMerge {
+                &Write::Merge {
                     iid: 7,
                     head: "abc".into()
                 }

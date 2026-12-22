@@ -2,9 +2,9 @@
 source: src/ui/session.rs
 expression: "frame(80, 16, |_| {})"
 ---
- ot  Why the parser's error paths read         waiting on you  ·  25m  ·  $0.40
-     better apart
+ ot  Why the parser's error paths read better apart      idle  ·  25m  ·  $0.40
 
+           · reading src/parser.rs
            · searching for ParseError
 
   claude   Three error paths share one match arm with the happy path. I'll   2h

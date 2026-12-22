@@ -95,7 +95,7 @@ impl Conn {
 
     /// One request, its one reply; Err when the connection is no good.
     fn ask(&mut self, mut msg: Value) -> Result<Value, ()> {
-        msg["version"] = json!(2);
+        msg["version"] = json!(3);
         msg["id"] = json!("ot");
         let line = format!("{msg}\n");
         self.writer.write_all(line.as_bytes()).map_err(|_| ())?;
@@ -120,15 +120,15 @@ impl Conn {
                 let Ok(snap) = self.ask(json!({ "method": "state.get" })) else {
                     return;
                 };
-                let snap = &snap["snapshot"];
+                let snap = &snap["result"];
                 let next = std::mem::take(&mut playing.next);
                 playing = playing_of(snap);
                 if playing.position != moved.0 || !playing.playing() {
                     moved = (playing.position, Instant::now());
                 }
-                playing.buffering = playing.playing() && moved.1.elapsed() > Duration::from_secs(1);
+                playing.buffering |= playing.playing() && moved.1.elapsed() > Duration::from_secs(1);
                 let now = (
-                    snap["playlist_revision"].as_i64().unwrap_or(0),
+                    snap["queue"]["revision"].as_i64().unwrap_or(0),
                     playing.index,
                 );
                 playing.next = if now == queue {
@@ -170,34 +170,15 @@ impl Conn {
         }
     }
 
-    /// The titles after track `index`. An operation is a job, answered once
-    /// it is done.
+    /// The titles after track `index`.
     fn next(&mut self, index: i64) -> Vec<String> {
-        let submit = json!({
-            "method": "operation.submit", "operation": "queue.list",
-            "params": { "offset": index + 1, "limit": 3 },
+        let list = json!({
+            "method": "queue.list", "params": { "offset": index + 1, "limit": 3 },
         });
-        let Ok(mut r) = self.ask(submit) else {
+        let Ok(r) = self.ask(list) else {
             return vec![];
         };
-        for _ in 0..20 {
-            let state = r["job"]["state"].as_str().unwrap_or("");
-            if state != "queued" && state != "running" {
-                break;
-            }
-            let id = r["job"]["id"].clone();
-            std::thread::sleep(Duration::from_millis(20));
-            match self.ask(json!({ "method": "job.get", "job_id": id })) {
-                Ok(again) => r = again,
-                Err(()) => return vec![],
-            }
-        }
-        let result = if r["job"]["result"].is_null() {
-            &r["result"]
-        } else {
-            &r["job"]["result"]
-        };
-        result["tracks"]
+        r["result"]["items"]
             .as_array()
             .map(|t| {
                 t.iter()
@@ -208,25 +189,28 @@ impl Conn {
     }
 }
 
-/// The player as a state snapshot says it stands.
-fn playing_of(snap: &Value) -> Playing {
-    let track = if snap["track"].is_null() {
-        &snap["logical_track"]
+/// The player as cliamp's state (protocol v3) says it stands. A stopped
+/// player has no track; what it would play is the queue's current one.
+fn playing_of(state: &Value) -> Playing {
+    let (player, queue) = (&state["player"], &state["queue"]);
+    let track = if state["track"].is_null() {
+        &queue["current"]
     } else {
-        &snap["track"]
+        &state["track"]
     };
+    let on = !state["track"].is_null();
     Playing {
-        state: snap["state"].as_str().unwrap_or("stopped").to_string(),
+        state: player["state"].as_str().unwrap_or("stopped").to_string(),
         title: track["title"].as_str().unwrap_or("").to_string(),
         artist: track["artist"].as_str().unwrap_or("").to_string(),
-        position: snap["position"].as_f64().unwrap_or(0.0),
-        duration: snap["duration"].as_f64().unwrap_or(0.0),
-        index: snap["index"].as_i64().unwrap_or(-1),
-        total: snap["total"].as_i64().unwrap_or(0),
-        volume: snap["volume"].as_f64().unwrap_or(0.0),
-        shuffle: snap["shuffle"] == true,
+        position: player["position"].as_f64().unwrap_or(0.0),
+        duration: player["duration"].as_f64().unwrap_or(0.0),
+        index: if on { queue["index"].as_i64().unwrap_or(-1) } else { -1 },
+        total: queue["length"].as_i64().unwrap_or(0),
+        volume: state["settings"]["volume"].as_f64().unwrap_or(0.0),
+        shuffle: queue["shuffle"] == true,
         next: vec![],
-        buffering: false,
+        buffering: player["buffering"] == true,
     }
 }
 
@@ -284,9 +268,14 @@ fn hits(rows: &str) -> Vec<Hit> {
 /// when it isn't running. Err says why it was refused, in one line.
 pub fn play(url: &str, now: bool) -> Result<(), String> {
     up()?;
-    let params = json!({ "path": url, "play": now }).to_string();
+    let params = if now {
+        json!({ "paths": [url], "play": true })
+    } else {
+        json!({ "paths": [url], "play_if_stopped": true })
+    }
+    .to_string();
     let out = Command::new("cliamp")
-        .args(["remote", "call", "url.load", "--params", &params, "--wait"])
+        .args(["remote", "call", "queue.add", "--params", &params])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("cliamp: {e}"))?;
@@ -371,8 +360,9 @@ mod tests {
 
     #[test]
     fn a_snapshot_is_read_whether_stopped_or_playing() {
-        let stopped = json!({ "revision": 1, "state": "stopped", "total": 15, "shuffle": true,
-            "logical_track": { "title": "Lofi", "path": "https://radio.cliamp.stream/lofi/stream" } });
+        let stopped = json!({ "revision": 1, "player": { "state": "stopped" }, "track": null,
+            "queue": { "index": 0, "length": 15, "shuffle": true,
+                "current": { "title": "Lofi", "path": "https://radio.cliamp.stream/lofi/stream" } } });
         let p = playing_of(&stopped);
         assert_eq!(
             (
@@ -385,8 +375,9 @@ mod tests {
             ("stopped", "Lofi", -1, 15, true)
         );
         assert!(!p.playing());
-        let playing = json!({ "revision": 2, "state": "playing", "track": { "title": "A set", "artist": "Someone" },
-            "position": 91.5, "duration": 3600.0, "index": 2, "total": 15, "volume": -4.0 });
+        let playing = json!({ "revision": 2, "player": { "state": "playing", "position": 91.5, "duration": 3600.0 },
+            "track": { "title": "A set", "artist": "Someone" },
+            "queue": { "index": 2, "length": 15 }, "settings": { "volume": -4.0 } });
         let p = playing_of(&playing);
         assert_eq!(
             (

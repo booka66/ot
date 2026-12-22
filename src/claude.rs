@@ -4,7 +4,8 @@
 //! read as it grows. An agent a session starts has a transcript of its own
 //! beside it (<id>/subagents/agent-<agent>.jsonl, with a .meta.json naming
 //! the tool call that started it, or the name a named one was given), read
-//! the same way under that call. ot never starts or owns a session here.
+//! the same way under that call. ot never starts or owns a session here,
+//! and ends one only when you say so (end).
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek, SeekFrom};
@@ -31,6 +32,9 @@ pub struct Session {
     /// What was said and done, in order.
     pub turns: Vec<Turn>,
     pub cost: f64,
+    /// Its last turn ended on an API error, Claude Code's own message
+    /// ("API Error: Connection lost mid-response"), so it went no further.
+    pub api_error: bool,
 }
 
 /// One thing that happened: what you typed, what Claude said, or a tool
@@ -82,11 +86,19 @@ pub struct Agent {
 pub enum State {
     /// Running and on something.
     Busy,
-    /// Running and waiting on you.
-    Idle,
-    /// Its process is gone.
+    /// Running, its turn over.
     #[default]
-    Gone,
+    Idle,
+    /// Running, its turn over on a question to you, or a dialog waiting on
+    /// your answer.
+    Asks,
+    /// Idle, and it moved since you last looked at it (model::Seen).
+    Unread,
+    /// Idle and unread because you marked it so (r), until you look again.
+    Marked,
+    /// Stopped on an API error, or waiting out retries of one: it goes on
+    /// once the network does, or you tell it to.
+    Error,
 }
 
 impl Session {
@@ -125,7 +137,8 @@ fn doing(turns: &[Turn]) -> String {
     }
 }
 
-/// How long a session whose process is gone stays listed.
+/// How long an agent in Rex stays listed once it stops with nothing to
+/// say.
 pub const SHOWN_FOR: i64 = 2 * 3600;
 
 /// Reads the sessions on `worktrees`, remembering how far into each
@@ -133,13 +146,14 @@ pub const SHOWN_FOR: i64 = 2 * 3600;
 #[derive(Default)]
 pub struct Reader {
     read: HashMap<PathBuf, (u64, Session)>,
+    /// Transcripts of one-shot runs (`claude -p`, as ot asks its own
+    /// questions), which are never listed.
+    asked: HashSet<PathBuf>,
 }
 
 impl Reader {
-    /// Every session running on one of `worktrees`, and the ones gone
-    /// quiet within SHOWN_FOR of `now`; the running ones first, newest
-    /// first in each.
-    pub fn sessions(&mut self, worktrees: &[Worktree], now: i64) -> Vec<Session> {
+    /// Every session running on one of `worktrees`, newest first.
+    pub fn sessions(&mut self, worktrees: &[Worktree]) -> Vec<Session> {
         let live = live();
         let mut out = vec![];
         for (i, checkout) in worktrees.iter().enumerate() {
@@ -158,19 +172,17 @@ impl Reader {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string();
-                let state = live.get(&id).copied();
-                let Ok(meta) = e.metadata() else { continue };
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
-                // A transcript nobody runs and nobody touched lately is not
-                // read at all, so a repo with hundreds costs nothing.
-                if state.is_none() && now - modified > SHOWN_FOR {
+                // Only a running session is listed: one you ended leaves at
+                // once.
+                let Some(&(state, pid)) = live.get(&id) else {
                     self.read.remove(&path);
+                    self.asked.remove(&path);
+                    continue;
+                };
+                if self.asked.contains(&path) {
                     continue;
                 }
+                let Ok(meta) = e.metadata() else { continue };
                 let (read_to, s) = self.read.entry(path.clone()).or_insert_with(|| {
                     let mut s = Session::default();
                     s.id = id.clone();
@@ -179,22 +191,33 @@ impl Reader {
                 });
                 if meta.len() > *read_to {
                     let (records, to) = lines_from(&path, *read_to);
+                    // Claude Code marks a one-shot run's records sdk-cli, and
+                    // yours cli.
+                    if records.iter().any(|v| v["entrypoint"] == "sdk-cli") {
+                        self.read.remove(&path);
+                        self.asked.insert(path);
+                        continue;
+                    }
                     for v in &records {
                         fold(s, v);
                     }
                     *read_to = to;
                 }
                 read_agents(&path.with_extension(""), s);
-                s.state = state.map_or(State::Gone, |(state, _)| state);
-                s.pid = state.and_then(|(_, pid)| pid);
+                s.state = match state {
+                    State::Idle if s.api_error => State::Error,
+                    State::Idle if asks(&s.turns) => State::Asks,
+                    state => state,
+                };
+                s.pid = pid;
                 s.works_on = works_on(checkout, i == 0, &s.branch);
-                if s.title.is_empty() || (s.state == State::Gone && now - s.at > SHOWN_FOR) {
+                if s.title.is_empty() {
                     continue;
                 }
                 out.push(s.clone());
             }
         }
-        out.sort_by_key(|s| (s.state == State::Gone, -s.at));
+        out.sort_by_key(|s| -s.at);
         out
     }
 }
@@ -308,6 +331,13 @@ fn slug(path: &Path) -> String {
         .collect()
 }
 
+/// Ends the session running as `pid` as quitting it would: it removes its
+/// file and leaves its transcript, so `claude --resume` brings it back.
+pub fn end(pid: u32) -> Result<(), String> {
+    let out = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).output().map_err(|e| e.to_string())?;
+    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+}
+
 /// The sessions running now, by id, each with its process, from the file
 /// each keeps under its pid while it runs and removes when it exits.
 fn live() -> HashMap<String, (State, Option<u32>)> {
@@ -327,6 +357,8 @@ fn live() -> HashMap<String, (State, Option<u32>)> {
         };
         let state = match v["status"].as_str() {
             Some("idle") => State::Idle,
+            // A dialog open on you: a question it asked, a permission.
+            Some("waiting") => State::Asks,
             _ => State::Busy,
         };
         let pid = e.path().file_stem().and_then(|p| p.to_str()?.parse().ok());
@@ -379,6 +411,9 @@ fn fold(s: &mut Session, v: &Value) {
     // agent's own.
     if v["isSidechain"] == true {
         return;
+    }
+    if matches!(v["type"].as_str(), Some("assistant" | "user")) {
+        s.api_error = v["isApiErrorMessage"] == true;
     }
     let calls = v["message"]["content"].as_array().into_iter().flatten();
     let stops = calls.filter(|p| p["name"] == "TaskStop").filter_map(|p| p["input"]["task_id"].as_str());
@@ -516,6 +551,38 @@ fn tool(p: &Value, cwd: &Path) -> String {
     }
 }
 
+/// Whether the turn ended on a question to you: the last thing said is
+/// Claude's, and a sentence in it asks one.
+pub fn asks(turns: &[Turn]) -> bool {
+    turns.last().is_some_and(|t| t.who == Who::Claude && questions(&t.text))
+}
+
+/// Whether a sentence in `text` ends in a question mark: one after a word,
+/// at the end or before a space or closing mark, outside code and links, so
+/// Rust's `?`, a ternary or ?id= in a URL isn't one.
+pub fn questions(text: &str) -> bool {
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        // Inline code goes, then any word that is a link.
+        let prose: String = line.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+        for word in prose.split_whitespace().filter(|w| !w.contains("://")) {
+            let word = word.trim_end_matches(['"', '\'', ')', '*', '_', '”', '’']);
+            let mut chars = word.chars().rev();
+            if chars.next() == Some('?') && chars.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, ')' | '"' | '”')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn first_line(t: &str) -> String {
     t.trim().lines().next().unwrap_or("").trim().to_string()
 }
@@ -528,6 +595,17 @@ fn seconds(iso: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_turn_that_ends_on_an_api_error_says_so_until_claude_goes_on() {
+        let mut s = Session::default();
+        let error = json!({ "type": "assistant", "isApiErrorMessage": true, "error": "server_error",
+            "message": { "model": "<synthetic>", "content": [{ "type": "text", "text": "API Error: Connection lost mid-response. The response above may be incomplete." }] } });
+        fold(&mut s, &error);
+        assert!(s.api_error);
+        fold(&mut s, &json!({ "type": "user", "message": { "content": "go on" } }));
+        assert!(!s.api_error, "told to go on, it is past it");
+    }
 
     fn session(records: &[Value]) -> Session {
         let mut s = Session {
@@ -616,6 +694,17 @@ mod tests {
         let s = session(&[edit.clone(), edit.clone(), edit]);
         assert_eq!(s.turns.len(), 1);
         assert_eq!((s.turns[0].times, s.turns[0].at), (3, 1_800_007_205));
+    }
+
+    #[test]
+    fn a_question_anywhere_in_claudes_last_word_asks_you_but_not_in_code_or_links() {
+        assert!(questions("Two calls are open.\n\nShould it wait for the check, or ship now? I'd hold it."));
+        assert!(questions("Want me to land it?"));
+        assert!(questions("**Ship it?**"));
+        assert!(!questions("Done; the tests pass."));
+        assert!(!questions("It returns `parse(x)?` now, see https://gitlab.com/x?id=3."));
+        assert!(!questions("```rust\nlet n = s.parse()?;\n```\nPushed."));
+        assert!(!questions("a ? b : c"));
     }
 
     #[test]

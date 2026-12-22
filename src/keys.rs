@@ -15,26 +15,74 @@ pub enum Act {
     Unfold,
     Fold,
     Link,
-    /// Copy a symbol and its path from the repo root: "total in src/sum.ts".
+    /// Copy what you are on as you'd paste it: a symbol and its path from
+    /// the repo root ("total in src/sum.ts"), or what the tour would raise.
     Copy,
+    /// Pick a row of the review's list by name, closed ones too.
+    Find,
     Web,
     Refresh,
     Review,
+    /// Your own nvim, without ot's review, in the review checkout at the
+    /// MR's head.
+    Edit,
+    /// Your shell, in the same checkout.
+    Shell,
     /// Open the review with Claude's tour of the change (tour.rs).
     Tour,
+    /// Forget the change's tour and have Claude tell it again.
+    Retour,
+    /// Go to the line of the finding you are on, its comment copied.
+    CommentRaised,
     /// The tour's next and previous step.
     NextStep,
     PrevStep,
     /// Read one of Claude's sessions.
     Read,
+    /// Mark the Claude on the row read, or unread again (model::Seen).
+    ToggleRead,
     /// Read the agent at work on a row.
     Agent,
-    /// Take over the terminal of one of hc's agents.
+    /// Show one of Rex's agents in its tab, in ot's place.
     Attach,
     /// Type something to it.
     Tell,
+    /// Name its Rex tab.
+    Rename,
+    /// Tie it to another row, picked in the finder.
+    Tie,
     /// Press its stop key.
     Stop,
+    /// End a Claude that isn't on a turn.
+    End,
+    /// Start a Claude in Rex on the row, and show its tab.
+    Claude,
+    /// Start a Claude in Rex on nothing in particular, and show its tab.
+    OneOff,
+    /// The same on the crew VM, starting the VM first when it is down.
+    OnCrew,
+    /// Find rows by the words anywhere in them.
+    Grep,
+    /// Start selecting rows from the cursor's as it moves, or stop.
+    Visual,
+    /// Select the cursor's row alone, or let it go, and step down.
+    Mark,
+    /// Copy what the selected MRs' tours raise, as one text to paste.
+    CopyRaised,
+    /// Let go of every selected row.
+    Unselect,
+    /// File the selected MRs in a group you name.
+    Group,
+    /// Jump to a row on the board as flash.nvim does.
+    Flash,
+    /// Attach again to the Claude you last attached to.
+    Back,
+    /// The start of the next section of the board, or of the one before.
+    NextSection,
+    PrevSection,
+    /// The next row the last search matched, or the one before.
+    NextMatch,
+    PrevMatch,
     /// Open a row's ticket in Linear.
     Ticket,
     /// The music screen.
@@ -67,6 +115,10 @@ pub enum Act {
     Rebase,
     /// Land the stack up to it (land.rs).
     Land,
+    /// Fold the project a row is under down to its name.
+    FoldProject,
+    /// Open it again.
+    UnfoldProject,
     Close,
     Ready,
     Pipeline,
@@ -104,6 +156,8 @@ pub enum Place {
     MyMerged,
     /// On someone else's.
     Theirs,
+    /// On an MR of another project (ot.alsoProject).
+    Elsewhere,
     /// On one of Claude's sessions.
     Session,
     /// On one of your tickets that has no MR yet.
@@ -112,14 +166,15 @@ pub enum Place {
     TicketMr,
     /// On a row one of Claude's agents is at work on.
     Agent,
-    /// On an agent hc runs, or the session of Claude's that is one.
-    Hc,
-    /// On one that is no session of Claude's to read.
-    HcAlone,
-    /// On a session of Claude's that hc runs.
-    HcSession,
+    /// On a row Claude is at work on in a Rex terminal.
+    AgentTerminal,
+    /// On an agent in Rex, or the session of Claude's that is one.
+    Terminal,
     /// On one that is on a turn.
-    HcWorking,
+    TerminalWorking,
+    /// On a Claude that isn't on a turn: idle, unread, waiting on you, or
+    /// stopped on an API error.
+    Resting,
     /// In one, reading it.
     Transcript,
     /// On the music screen.
@@ -130,6 +185,10 @@ pub enum Place {
     FoldShut,
     /// On it while it is open.
     FoldOpen,
+    /// On an MR or ticket under a project's name.
+    InProject,
+    /// On a project's name while it is folded.
+    ProjectShut,
     /// In nvim's review, which the plugin maps: its list.
     List,
     /// And its code, which on your own MR you edit: the review's keys
@@ -139,28 +198,9 @@ pub enum Place {
     Selection,
     /// On the page of Claude's tour.
     Tour,
+    /// With rows selected on the board (Act::Visual, Act::Mark).
+    Visual,
 }
-
-/// Every place on the board, for its help screen.
-pub const BOARD: &[Place] = &[
-    Place::Board,
-    Place::Mr,
-    Place::Mine,
-    Place::MyDraft,
-    Place::MyFailed,
-    Place::MyMerged,
-    Place::Theirs,
-    Place::Session,
-    Place::Ticket,
-    Place::TicketMr,
-    Place::Agent,
-    Place::Hc,
-    Place::HcAlone,
-    Place::HcSession,
-    Place::HcWorking,
-    Place::FoldShut,
-    Place::FoldOpen,
-];
 
 /// Every place in nvim's review, for the plugin.
 /// The places the review in nvim has, whose keys it is sent; the player
@@ -202,23 +242,34 @@ pub const KEYS: &[Key] = &[
     k("k", "", "previous line", &[Code], Act::Up),
     k("g", "", "first row", &[Board], Act::Top),
     k("G", "", "last row", &[Board], Act::Bottom),
-    k("enter", "open", "open the review; on a row whose rebase is ready, see it and say y", &[Mr], Act::Review),
-    k("T", "tour", "open the review on Claude's tour: what the change does, then its code in the order it runs", &[Mr], Act::Tour),
+    k("v", "", "select this row, or let it go, for t, Y, y or m", &[Board], Act::Mark),
+    k("V", "", "select rows from this one as you move, for t, Y, y or m; V again keeps them selected and stops", &[Board], Act::Visual),
+    k("t", "tour", "have Claude tour every selected MR at once, in the background; they stay selected for Y", &[Visual], Act::Tour),
+    k("Y", "findings", "copy what the selected MRs' tours raise, as one text to paste to a Claude", &[Visual], Act::CopyRaised),
+    k("y", "copy", "copy the selected rows' links, one a line", &[Visual], Act::Copy),
+    k("m", "group", "file the selected MRs in a group you name", &[Visual], Act::Group),
+    k("esc", "stop", "let go of every selected row", &[Visual], Act::Unselect),
+    k("enter", "open", "open the review, on Claude's tour if it has one; on a row whose rebase is ready, see it and say y", &[Mr], Act::Review),
+    k("<leader>mt", "tour", "have Claude tour the change in the background, what it does, then its code in the order it runs; enter opens it; with rows selected, every MR of them", &[Mr], Act::Tour),
+    k("<leader>mT", "retour", "throw away the change's tour and have Claude tour it again, with today's prompt; with rows selected, every MR of them", &[Mr], Act::Retour),
     k("n", "", "the tour's next step", &[List], Act::NextStep),
     k("p", "", "the tour's previous step", &[List], Act::PrevStep),
     k("n", "next step", "the next step", &[Tour], Act::NextStep),
     k("p", "previous", "the step before", &[Tour], Act::PrevStep),
     k("enter", "its code", "into the file, at the step you are reading", &[Tour], Act::Into),
+    k("c", "comment it", "into the file at the finding you are on, with Claude's comment on it copied to paste", &[Tour], Act::CommentRaised),
     k("q", "", "back to the board", &[Tour], Act::Leave),
     k("<leader>mn", "", "back to the tour, at its next step", &[Code], Act::NextStep),
     k("<leader>mp", "", "back to the tour, at the step you came from", &[Code], Act::PrevStep),
-    k("enter", "read", "read the session", &[Session], Act::Read),
-    k("t", "agent", "read what Claude, at work on it, says and does", &[Agent], Act::Agent),
-    k("enter", "attach", "take over the agent's terminal; ctrl+\\ there comes back", &[HcAlone], Act::Attach),
-    k("a", "attach", "the same on a session hc runs, where enter reads it", &[HcSession], Act::Attach),
-    k("s", "tell", "type something to the agent; enter sends it, once nobody is typing there", &[Hc], Act::Tell),
-    k("x", "stop", "press the agent's stop key, once you say y", &[HcWorking], Act::Stop),
-    k("l", "ticket", "open the ticket it is for in Linear", &[TicketMr], Act::Ticket),
+    k("<leader>ct", "read", "read what the Claude says and does", &[Session], Act::Read),
+    k("<leader>ct", "read", "read what the Claude on it says and does", &[Agent], Act::Agent),
+    k("i", "attach", "show the Claude on it in its Rex tab, in ot's place; Rex's Navigate Back comes back", &[AgentTerminal, Terminal], Act::Attach),
+    k("<leader>cs", "tell", "type something to it; enter sends it", &[Terminal], Act::Tell),
+    k("<leader>ce", "rename", "name it, here and in Rex's sidebar; an empty name goes back to Claude's own", &[AgentTerminal, Terminal], Act::Rename),
+    k("<leader>cm", "move", "move it to another MR, ticket or project, picked by name, as when it starts on a row; it stays there until moved again", &[AgentTerminal, Terminal], Act::Tie),
+    k("<leader>cx", "stop", "press its stop key, once you say y", &[TerminalWorking], Act::Stop),
+    k("<leader>cx", "end", "end it, once you say y; its conversation stays, so claude --resume brings it back", &[Resting], Act::End),
+    k("<leader>lo", "open", "open the ticket it is for in Linear", &[TicketMr], Act::Ticket),
     k("j", "", "down a line", &[Transcript], Act::Down),
     k("k", "", "up a line", &[Transcript], Act::Up),
     k(
@@ -297,6 +348,7 @@ pub const KEYS: &[Key] = &[
         Act::Fold,
     ),
     k("enter", "code", "into the code", &[List], Act::Into),
+    k("/", "find", "find a symbol by name, closed ones too, and land on it", &[List], Act::Find),
     k(
         "l",
         "open",
@@ -357,69 +409,72 @@ pub const KEYS: &[Key] = &[
         Act::Viewed,
     ),
     k(
-        "m",
+        "<leader>mm",
         "merge",
         "merge it, now or once its pipeline passes and it's approved, once you say y",
         &[Mine],
         Act::Merge,
     ),
     k(
-        "b",
+        "<leader>mb",
         "rebase",
         "rebase it here with the stack it is in, Claude settling conflicts; pushed once you see it and say y",
         &[Mine],
         Act::Rebase,
     ),
     k(
-        "R",
+        "<leader>mR",
         "ready",
         "mark it ready and start a pipeline, once you say y",
         &[MyDraft],
         Act::Ready,
     ),
     k(
-        "r",
+        "<leader>mr",
         "retry",
         "retry its failed jobs",
         &[MyFailed],
         Act::Retry,
     ),
     k(
-        "N",
+        "<leader>mp",
         "pipeline",
         "start a new pipeline",
         &[Mine],
         Act::Pipeline,
     ),
     k(
-        "L",
+        "<leader>ml",
         "land",
         "land it and the MRs under it, one at a time, each once the one below is live in production; again stops it",
         &[Mine],
         Act::Land,
     ),
     k(
-        "a",
+        "<leader>ma",
         "reviewers",
         "change who reviews it",
         &[Mine],
         Act::Reviewers,
     ),
     k(
-        "c",
+        "<leader>mc",
         "cc",
         "change who its description cc's, from your Slack; until it is live in production",
         &[Mine, MyMerged],
         Act::Cc,
     ),
     k(
-        "X",
+        "<leader>mx",
         "close",
         "close it, once you say y",
         &[Mine],
         Act::Close,
     ),
-    k("A", "approve", "approve it, once you say how", &[Theirs, List], Act::Approve),
+    k("z", "fold", "fold its project down to its name", &[InProject], Act::FoldProject),
+    k("z", "unfold", "open the project again", &[ProjectShut], Act::UnfoldProject),
+    k("<leader>ma", "approve", "approve it, once you say how", &[Theirs], Act::Approve),
+    k("A", "approve", "approve it, once you say how", &[List], Act::Approve),
     k(
         "S",
         "submit",
@@ -439,6 +494,13 @@ pub const KEYS: &[Key] = &[
         "",
         "comment on the lines selected",
         &[Selection],
+        Act::Comment,
+    ),
+    k(
+        "<leader>mc",
+        "comment",
+        "comment on the code line you are on, else on the step's line; outside a step, on the MR",
+        &[Tour],
         Act::Comment,
     ),
     k(
@@ -462,8 +524,8 @@ pub const KEYS: &[Key] = &[
         &[Code],
         Act::Resolve,
     ),
-    k("y", "link", "copy the MR's link", &[Mr], Act::Link),
-    k("y", "link", "copy the ticket's link", &[Ticket], Act::Link),
+    k("<leader>my", "link", "copy the MR's link", &[Mr], Act::Link),
+    k("<leader>ly", "link", "copy the ticket's link", &[Ticket], Act::Link),
     k(
         "y",
         "",
@@ -471,8 +533,14 @@ pub const KEYS: &[Key] = &[
         &[List],
         Act::Copy,
     ),
-    k("w", "web", "open the MR in the browser", &[Mr, List], Act::Web),
-    k("w", "web", "open the ticket in Linear", &[Ticket], Act::Web),
+    k("<leader>my", "copy", "copy every flag and question to raise, under the MR's number", &[Tour], Act::Copy),
+    k("<leader>mw", "web", "open the MR in the browser", &[Mr], Act::Web),
+    k("enter", "open", "open the MR in the browser: its project isn't this checkout", &[Elsewhere], Act::Web),
+    k("<leader>mv", "nvim", "your own nvim, without the review, in ot's review checkout at the MR's head", &[Mr], Act::Edit),
+    k("<leader>ms", "shell", "your shell in ot's review checkout at the MR's head; exit comes back", &[Mr], Act::Shell),
+    k("w", "web", "open the MR in the browser", &[List], Act::Web),
+    k("ctrl-\\", "claude", "show the MR's Claude, the one ␣cc takes you to, in its Rex tab; Rex's Navigate Back comes back to the review", &[List, Code, Tour], Act::Attach),
+    k("<leader>lo", "open", "open the ticket in Linear", &[Ticket], Act::Web),
     k(
         "u",
         "",
@@ -483,12 +551,26 @@ pub const KEYS: &[Key] = &[
     k("?", "", "these keys", &[Board, List, Code], Act::Help),
     k("q", "", "back to the board", &[List, Code], Act::Leave),
     k("q", "", "quit", &[Board], Act::Quit),
+    k("r", "un/read", "mark the Claude on it read, or unread again; coming back from one marks it read", &[Session, Terminal, Agent, AgentTerminal], Act::ToggleRead),
+    k("<leader>cc", "on this row", "the row's Claude: the one on it or on its swarm chain, else a new one told this row's MR, ticket or project; the panel says which folder", &[Board], Act::Claude),
+    k("<leader>cn", "one-off", "start a one-off Claude in your checkout, tied to no row, and attach", &[Board], Act::OneOff),
+    k("<leader>cr", "on crew", "a new Claude on the crew VM, tied to this MR, ticket or project so it shows under it, even when it has one already (␣cc reaches that one); on any other row a one-off in crew's ~/project; with the VM down, wake it first", &[Board], Act::OnCrew),
+    k("s", "", "jump as flash does: type a name, then the letter on the row you want", &[Board], Act::Flash),
+    k("ctrl-\\", "", "back to the Claude you last attached to; ctrl+\\ there comes back", &[Board], Act::Back),
+    k("<leader>sf", "find", "find a row by name, fuzzily, folded ones too, or something the cursor's row does", &[Board], Act::Find),
+    k("<leader>sg", "grep", "find rows by words anywhere in them, every Claude's whole transcript too", &[Board], Act::Grep),
+    k("]", "", "the next section: main, a project, Claude's list, not sent", &[Board], Act::NextSection),
+    k("[", "", "the section before", &[Board], Act::PrevSection),
+    k("n", "", "the next row the last search matched", &[Board], Act::NextMatch),
+    k("N", "", "the row before it the last search matched", &[Board], Act::PrevMatch),
 ];
 
 /// A key press as the table writes it.
 pub fn name(ev: &KeyEvent) -> String {
     let base = match ev.code {
         KeyCode::Char(' ') => "space".into(),
+        // Some terminals send ctrl+\ as the ctrl+4 it shares a code with.
+        KeyCode::Char('4') if ev.modifiers.contains(KeyModifiers::CONTROL) => "\\".into(),
         KeyCode::Char(c) => c.to_string(),
         KeyCode::Enter => "enter".into(),
         KeyCode::Esc => "esc".into(),
@@ -496,6 +578,8 @@ pub fn name(ev: &KeyEvent) -> String {
         KeyCode::Backspace => "backspace".into(),
         KeyCode::Left => "left".into(),
         KeyCode::Right => "right".into(),
+        KeyCode::Up => "up".into(),
+        KeyCode::Down => "down".into(),
         _ => return String::new(),
     };
     if ev.modifiers.contains(KeyModifiers::CONTROL) {
@@ -526,6 +610,64 @@ fn applies(k: &Key, at: &[Place]) -> bool {
     k.on.iter().any(|p| at.contains(p))
 }
 
+/// The board's leader, which space types: a key under it is written
+/// "<leader>mm", and the menu (next) shows what can follow.
+pub const LEADER: &str = "<leader>";
+
+/// The leader's groups, by what follows it, and the menu's word for each.
+const GROUPS: &[(&str, &str)] = &[("<leader>c", "claude"), ("<leader>m", "MR"), ("<leader>l", "ticket"), ("<leader>s", "search")];
+
+/// What can follow `typed` where the cursor is, for the menu: each next
+/// key once, with a group's name or a key's word, and whether it opens a
+/// group rather than doing something.
+pub fn next(typed: &str, at: &[Place]) -> Vec<(String, &'static str, bool)> {
+    let mut out: Vec<(String, &'static str, bool)> = vec![];
+    let typed = presses(typed);
+    for k in KEYS.iter().filter(|k| applies(k, at)) {
+        let all = presses(k.key);
+        if all.len() <= typed.len() || all[..typed.len()] != typed[..] {
+            continue;
+        }
+        let step = all[typed.len()].to_string();
+        if out.iter().any(|(s, ..)| *s == step) {
+            continue;
+        }
+        let deeper = format!("{}{step}", typed.concat());
+        let group = GROUPS.iter().find(|(g, _)| *g == deeper).filter(|_| all.len() > typed.len() + 1);
+        out.push(match group {
+            Some((_, name)) => (step, *name, true),
+            None => (step, k.word, false),
+        });
+    }
+    out
+}
+
+/// The presses a key is typed with: a named key ("enter", "ctrl-d") is one;
+/// under the leader, the leader, then space or one character each.
+fn presses(key: &str) -> Vec<&str> {
+    let Some(mut rest) = key.strip_prefix(LEADER) else {
+        return vec![key];
+    };
+    let mut out = vec![LEADER];
+    while !rest.is_empty() {
+        let n = if rest.starts_with("space") { "space".len() } else { rest.chars().next().map_or(1, char::len_utf8) };
+        out.push(&rest[..n]);
+        rest = &rest[n..];
+    }
+    out
+}
+
+/// A key as the screen shows it, the leader as ␣.
+pub fn shown(key: &str) -> String {
+    key.replace(LEADER, "␣").replace("space", "␣")
+}
+
+/// The key that does `act` in one of the places `at`, as the screen shows
+/// it, so what the board says to press stays the key that does it.
+pub fn of(act: Act, at: &[Place]) -> String {
+    KEYS.iter().find(|k| k.act == act && applies(k, at)).map_or_else(String::new, |k| shown(k.key))
+}
+
 /// What a key does where the cursor is. Two rows can share a key in places
 /// that are never both true (enter on an MR, enter on the fold); where they
 /// could be, the first row in the table wins.
@@ -544,4 +686,25 @@ pub fn footer(at: &[Place]) -> impl Iterator<Item = &'static Key> + '_ {
 /// The keys the help screen lists, given every place on a screen.
 pub fn help(places: &[Place]) -> impl Iterator<Item = &'static Key> + '_ {
     KEYS.iter().filter(move |k| applies(k, places))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_opens_a_menu_of_what_can_follow_where_the_cursor_is() {
+        let mine = [Place::Board, Place::Mr, Place::Mine];
+        let top = next(LEADER, &mine);
+        assert!(top.contains(&("m".into(), "MR", true)) && top.contains(&("c".into(), "claude", true)), "{top:?}");
+        assert!(!top.iter().any(|(k, ..)| k == "l"), "no ticket, no ticket group: {top:?}");
+        assert!(next("<leader>m", &mine).contains(&("m".into(), "merge", false)), "merge does something");
+        assert_eq!(act("<leader>mm", &mine), Some(Act::Merge));
+        assert_eq!(shown("<leader>mm"), "␣mm");
+        assert!(!top.iter().any(|(k, ..)| k == "space"), "␣␣ does nothing: {top:?}");
+        assert_eq!(act("s", &mine), Some(Act::Flash));
+        assert_eq!(shown("<leader>space"), "␣␣");
+        assert!(next("<leader>sp", &mine).is_empty(), "s then p isn't the start of space");
+        assert!(next("e", &mine).is_empty(), "nor e the start of enter");
+    }
 }

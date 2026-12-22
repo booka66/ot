@@ -8,10 +8,12 @@ mod ask;
 mod brief;
 mod cache;
 mod claude;
+mod clipboard;
 mod config;
+mod float;
 mod git;
 mod gitlab;
-mod hc;
+mod terminal;
 mod judge;
 mod keys;
 mod land;
@@ -22,6 +24,8 @@ mod nvim;
 mod rebase;
 mod review;
 mod slack;
+mod swarm;
+mod tabname;
 mod tour;
 mod ui;
 mod worktree;
@@ -30,14 +34,15 @@ mod write;
 use config::Config;
 use gitlab::Shared;
 use keys::Act;
-use model::{bang, Board, Snapshot};
+use model::{bang, Board, Mr, Snapshot};
 use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event, KeyEventKind};
 use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
+use ratatui::crossterm::cursor::Show;
+use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -63,10 +68,14 @@ const READING: &str = "Claude reading";
 enum Msg {
     Term(Event),
     Fetched(Result<Snapshot, String>),
+    /// The board's MRs again with what fill() asked after it went up.
+    Filled(Result<Vec<model::Mr>, String>),
     /// Claude's sessions on this repo, whenever one of them changes.
     Claude(Vec<claude::Session>),
-    /// hc's Claude Code agents, whenever one of them changes.
-    Hc(Vec<hc::Agent>),
+    /// The Claude Code agents in Rex, whenever one of them changes, and the
+    /// swarm plans, which are written before their agents start.
+    /// the agents in Rex, the machines it can't reach, and the swarms' plans.
+    Terminals(Vec<terminal::Agent>, Vec<String>, Vec<swarm::Swarm>),
     /// What cliamp plays and its bands, FPS times a second while it plays.
     Music(music::Frame),
     /// What a search for `query` found.
@@ -116,8 +125,11 @@ enum Msg {
         iid: u64,
         result: Result<String, String>,
     },
-    /// How something asked of one of hc's agents went, for the note.
+    /// How something asked of one of Rex's agents went, for the note.
     Asked(String),
+    /// How Claude's telling of the tour of `mark` (tour::mark) went, for
+    /// the note: its row says so.
+    Told { mark: String, how: String },
     /// Haiku's line on where an agent that stopped stands, or why not.
     Brief {
         worker: model::Worker,
@@ -127,6 +139,8 @@ enum Msg {
     Slack(Result<Vec<String>, String>),
     /// Everyone in the GitLab project, by username, or why not.
     Members(Result<Vec<String>, String>),
+    /// Crew started in the background (Mode::Revive), or why it didn't.
+    Woke(Result<(), String>),
     /// Your tickets, as Linear gave them after GitLab's answer, or why not.
     Tickets(Result<Vec<model::Ticket>, String>),
     /// The review checkout, looked at once nothing else was at it: how
@@ -161,8 +175,21 @@ enum Next {
     Quit,
     /// The terminal to nvim, for a review, until it quits.
     Review(nvim::Open),
-    /// The terminal to one of hc's agents, until you detach.
-    Attach(hc::Agent),
+    /// The terminal to your nvim or shell in the review checkout at an
+    /// MR's head (nvim::at_head), until it exits.
+    InCheckout(Mr, Tool),
+    /// One of Rex's agents, shown in its tab.
+    Attach(terminal::Agent),
+    /// The terminal to starting the swarm's VM, which brings back the
+    /// Claudes it ran; then the act again.
+    Wake(Act),
+}
+
+/// What runs in the review checkout for Next::InCheckout.
+#[derive(Clone, Copy)]
+enum Tool {
+    Nvim,
+    Shell,
 }
 
 /// A pick cliamp is loading, until it answers for that url.
@@ -190,7 +217,16 @@ struct App {
     wrote: Option<Instant>,
     snap: Snapshot,
     sessions: Vec<claude::Session>,
-    agents: Vec<hc::Agent>,
+    agents: Vec<terminal::Agent>,
+    /// The hosts Rex can't reach: the crew VM while it is stopped.
+    unreached: Vec<String>,
+    /// Crew was found down once this run and you were asked what to bring
+    /// back, so it isn't asked again.
+    revive_asked: bool,
+    /// Crew is starting in the background.
+    waking: bool,
+    /// When you last looked at each Claude, which turns an idle one read.
+    seen: model::Seen,
     playing: Option<music::Playing>,
     hills: ui::music::Hills,
     /// How wide the last draw was, which the bars are laid out for.
@@ -244,10 +280,25 @@ struct App {
     members: Vec<String>,
     /// Your tickets, as Linear last said, kept between runs.
     tickets: Vec<model::Ticket>,
+    swarms: Vec<swarm::Swarm>,
+    /// What you last searched for, which n and N step through.
+    last_find: Option<(boardui::Search, String)>,
+    /// The Claude you last attached to, which ctrl+\ goes back to.
+    last_attached: Option<terminal::Agent>,
+    /// The Mac's clipboard image kept on a host, from when a Claude there is
+    /// first shown until ot ends, as its tab outlives any one look at it.
+    pasting: Option<clipboard::Mirror>,
     /// Haiku's line on each agent on the board that stopped.
     briefs: brief::Briefs,
+    /// The tours (tour::mark) this ot asked for and is still telling: Claude
+    /// takes its lock only once the change and its description are read.
+    telling: HashSet<String>,
     /// What each row waited on you for when ot last looked (tell).
     told: BTreeMap<String, String>,
+    /// What came to wait on you while ot was out of sight, until you look.
+    unseen: Vec<String>,
+    /// What ot last told Rex of itself.
+    reported: terminal::Report,
     /// The terminal has focus, as far as it has said.
     focused: bool,
 }
@@ -281,6 +332,10 @@ impl App {
             snap,
             sessions: vec![],
             agents: vec![],
+            unreached: vec![],
+            revive_asked: false,
+            waking: false,
+            seen: model::Seen::default(),
             playing: None,
             hills: ui::music::Hills::default(),
             width: 80,
@@ -305,10 +360,22 @@ impl App {
             slack: vec![],
             members: vec![],
             tickets,
+            swarms: vec![],
+            last_find: None,
+            last_attached: None,
+            pasting: None,
             briefs: brief::Briefs::default(),
+            telling: HashSet::new(),
             told: BTreeMap::new(),
+            unseen: vec![],
+            reported: terminal::Report::Quiet,
             focused: true,
         };
+        app.view.shut = cache::folded(&app.cfg.project);
+        app.seen = cache::seen(&app.cfg.project);
+        // The first run's marks start now; kept, they keep starting then.
+        let _ = cache::save_seen(&app.cfg.project, &app.seen);
+        app.read_tours();
         app.rebuild();
         app.view.top(&app.board);
         (app, rx)
@@ -322,7 +389,9 @@ impl App {
             &self.sessions,
             &self.agents,
             &self.tickets,
+            &self.swarms,
             jiff::Timestamp::now().as_second(),
+            &self.seen,
         );
         self.view.settle(&self.board);
     }
@@ -362,10 +431,26 @@ impl App {
             .map(|(row, what)| format!("{row}: {what}"))
             .collect();
         self.told = now;
-        if !news.is_empty() && !self.focused {
-            // The text goes as an argument, so nothing in it is read as script.
-            let script = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title \"ot\"", "-e", "end run"];
-            off_thread("osascript", &[&script[..], &[&news.join("\n")]].concat(), String::new());
+        if !self.focused {
+            self.unseen.extend(news);
+        }
+    }
+
+    /// Tells Rex what ot waits on you for since you last looked, else what
+    /// it is doing; only when that changed.
+    fn report(&mut self) {
+        let now = if !self.unseen.is_empty() {
+            terminal::Report::Waiting(self.unseen.clone())
+        } else if self.doing.values().any(|d| !d.on_you) {
+            let mut doing: Vec<(&u64, &Doing)> = self.doing.iter().filter(|(_, d)| !d.on_you).collect();
+            doing.sort_by_key(|(iid, _)| **iid);
+            terminal::Report::Working(doing.iter().map(|(iid, d)| format!("{} {}", d.word, bang(**iid))).collect())
+        } else {
+            terminal::Report::Quiet
+        };
+        if now != self.reported {
+            terminal::report(&now);
+            self.reported = now;
         }
     }
 
@@ -410,6 +495,34 @@ impl App {
         }
     }
 
+    /// Where each MR's tour stands, as the tours on disk and v's marks say:
+    /// after a refresh, a review, or Claude finishing one.
+    fn read_tours(&mut self) {
+        let (tours, viewed) = (cache::tour_dir(&self.cfg.project), cache::viewed(&self.cfg.project));
+        for m in &mut self.snap.mrs {
+            let asked = self.telling.contains(&tour::mark(m)).then_some(model::Toured::Telling);
+            m.tour = tour::stand(&tours, m, &viewed).or(asked);
+        }
+    }
+
+    /// fill()'s answer, onto the board's MRs still as it found them.
+    fn on_filled(&mut self, answer: Result<Vec<model::Mr>, String>) {
+        let filled = match answer {
+            Ok(filled) => filled,
+            Err(e) => return self.note = Some(format!("couldn't size MRs: {e}")),
+        };
+        for m in &mut self.snap.mrs {
+            let Some(f) = filled.iter().find(|f| f.iid == m.iid && f.head == m.head && f.base == m.base) else {
+                continue;
+            };
+            (m.adds, m.dels, m.files) = (f.adds, f.dels, f.files);
+            if f.open_threads == m.open_threads {
+                m.threads_waiting = f.threads_waiting;
+            }
+        }
+        self.rebuild();
+    }
+
     fn on_fetched(&mut self, answer: Result<Snapshot, String>) {
         self.fetching = false;
         self.next_fetch = Instant::now() + self.every();
@@ -432,6 +545,7 @@ impl App {
                         self.doing.remove(&iid);
                     }
                 }
+                self.read_tours();
                 self.rebuild();
                 // Only on an answer from after every write landed.
                 if !again {
@@ -698,6 +812,12 @@ impl App {
         }
     }
 
+    fn keep_folded(&mut self) {
+        if let Err(e) = cache::save_folded(&self.cfg.project, &self.view.shut) {
+            self.note = Some(e);
+        }
+    }
+
     /// b: the MR's stack rebased here, off the UI thread, its row saying
     /// what that is at; what it will do comes back to ask about. Past the
     /// MR it sat on, if that merged, however it did (model::layers).
@@ -778,8 +898,8 @@ impl App {
         self.doing.insert(
             iid,
             Doing {
-                word: "rebase ready".into(),
-                detail: "the rebase is ready to push: enter or b shows what it will do and asks".into(),
+                word: boardui::REBASE_READY.into(),
+                detail: format!("the rebase is ready to push: {} or {} shows what it will do and asks", keys::of(Act::Review, &[keys::Place::Mr]), keys::of(Act::Rebase, &[keys::Place::Mine])),
                 on_you: true,
             },
         );
@@ -899,12 +1019,24 @@ impl App {
                 .to_zoned(jiff::tz::TimeZone::system());
             format!("as of {}", t.strftime("%H:%M"))
         });
-        match (at, self.fetching) {
-            (Some(at), true) => format!("{at}  ·  asking GitLab…"),
-            (Some(at), false) => at,
-            (None, true) => "asking GitLab…".into(),
-            (None, false) => String::new(),
+        let fetching = self.fetching.then(|| "asking GitLab…".to_string());
+        at.into_iter().chain(fetching).collect::<Vec<_>>().join("  ·  ")
+    }
+
+    /// You looked at the Claudes kept under `keys` just now: idle, they read.
+    fn saw(&mut self, keys: Vec<String>) {
+        let now = jiff::Timestamp::now().as_second();
+        for k in keys {
+            self.seen.saw(k, now);
         }
+        let _ = cache::save_seen(&self.cfg.project, &self.seen);
+        self.rebuild();
+    }
+
+    /// Nothing you are in the middle of and nothing ot is doing for you, so
+    /// ot can start over without losing either.
+    fn at_rest(&self) -> bool {
+        matches!(self.shown, Shown::Board) && matches!(self.view.mode, Mode::Board) && self.view.leader.is_none() && self.doing.is_empty() && self.prepared.is_empty()
     }
 
     fn picked(&self) -> Option<&model::Mr> {
@@ -914,13 +1046,293 @@ impl App {
         }
     }
 
-    fn picked_agent(&self) -> Option<&hc::Agent> {
-        let address = match self.view.item(&self.board)? {
-            model::Item::Hc { address, .. } => address,
+    /// The open MRs selected, or with nothing selected the one the cursor
+    /// is on. A merged one's tour would be swept as it is told.
+    fn picked_mrs(&self) -> Vec<Mr> {
+        if !self.view.selecting() {
+            return self.picked().cloned().into_iter().collect();
+        }
+        let of = |p: &Pick| if let Pick::Mr(iid) = p { self.snap.mr(*iid).cloned() } else { None };
+        self.view.selected(&self.board).iter().filter_map(of).filter(|m| m.reach.is_none()).collect()
+    }
+
+    /// Has a Claude tour each of `mrs`, all at once in the background, told
+    /// `again` from scratch or not.
+    fn tour(&mut self, mrs: Vec<Mr>, again: bool) {
+        if mrs.is_empty() {
+            return self.note = Some("no open MRs selected".into());
+        }
+        if again {
+            for mr in &mrs {
+                tour::forget(&cache::tour_dir(&self.cfg.project), &cache::raised_path(&self.cfg.project, mr.iid), mr);
+                cache::unview(&self.cfg.project, &tour::mark(mr));
+            }
+        }
+        let all = mrs.len();
+        self.note = Some(match &mrs[..] {
+            [mr] => format!("Claude is touring {}…", bang(mr.iid)),
+            _ => format!("Claude is touring {all} MRs…"),
+        });
+        self.telling.extend(mrs.iter().map(tour::mark));
+        self.read_tours();
+        let tell = |mr: Mr| {
+            let (tx, project, gitlab) = (self.tx.clone(), self.cfg.project.clone(), self.gitlab.clone());
+            let stack = tour::Stack::of(&self.snap, &self.was_on, &mr);
+            std::thread::spawn(move || {
+                let iid = bang(mr.iid);
+                let failed = nvim::tell(&project, &mr, &stack, &gitlab).err().map(|e| format!("no tour of {iid}: {e}"));
+                let how = failed.clone().unwrap_or_else(|| format!("{iid}'s tour is ready; enter opens it"));
+                let _ = tx.send(Msg::Told { mark: tour::mark(&mr), how });
+                failed
+            })
+        };
+        let telling: Vec<_> = mrs.into_iter().map(tell).collect();
+        if all == 1 {
+            return;
+        }
+        // Each note takes the last one's place, so the failures are said
+        // again together at the end.
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let failed: Vec<String> = telling.into_iter().filter_map(|t| t.join().unwrap_or_else(|_| Some("a tour stopped".into()))).collect();
+            let ready = format!("{} of {all} tours are ready", all - failed.len());
+            tx.send(Msg::Asked([vec![ready], failed].concat().join("; ")))
+        });
+    }
+
+    /// Copies what the tours of `mrs` raise as one text, and says which MRs
+    /// had nothing to copy.
+    fn copy_raised(&mut self, mrs: Vec<Mr>) {
+        self.note = Some("copying findings…".into());
+        let (tx, project) = (self.tx.clone(), self.cfg.project.clone());
+        let mrs: Vec<(bool, Mr)> = mrs.into_iter().map(|m| (model::drives(&m, &self.snap.me, &self.cfg.rules), m)).collect();
+        std::thread::spawn(move || {
+            let (mut found, mut raised, mut without) = (0, vec![], vec![]);
+            for (mine, mr) in mrs {
+                let iid = bang(mr.iid);
+                if !told(&mr) {
+                    without.push(format!("{iid} has no finished tour"));
+                    continue;
+                }
+                match nvim::raised(&project, &mr) {
+                    Ok(Some((_, 0))) => without.push(format!("{iid} raises nothing")),
+                    Ok(Some((text, n))) => {
+                        found += n;
+                        raised.push((mine, text));
+                    }
+                    Ok(None) => without.push(format!("{iid}'s tour is gone")),
+                    Err(e) => without.push(format!("{iid}: {e}")),
+                }
+            }
+            let s = |n: usize| if n == 1 { "" } else { "s" };
+            let copied = match raised.len() {
+                0 => "nothing copied".to_string(),
+                on => format!("copied {found} finding{} on {on} MR{}", s(found), s(on)),
+            };
+            if !raised.is_empty() {
+                off_thread("pbcopy", &[], tour::paste(raised));
+            }
+            tx.send(Msg::Asked([vec![copied], without].concat().join("; ")))
+        });
+    }
+
+    fn picked_agent(&self) -> Option<&terminal::Agent> {
+        self.agent_of(self.view.item(&self.board)?)
+    }
+
+    /// The agent in Rex that is the Claude on `item`'s row, if it runs in Rex.
+    fn agent_of(&self, item: &model::Item) -> Option<&terminal::Agent> {
+        let address = match item {
+            model::Item::Terminal { address, .. } => address,
             model::Item::Claude { terminal, .. } => terminal.as_ref()?,
+            model::Item::Mr { agent, .. } | model::Item::Ticket { agent, .. } | model::Item::Label { lead: agent, .. } => agent.as_ref()?.terminal.as_ref()?,
             _ => return None,
         };
         self.agents.iter().find(|a| a.address == *address)
+    }
+
+    /// The Claude on `item`'s row as ␣cx ends it: by its Rex terminal, else its
+    /// process. None for an agent within a session, which would end the session.
+    fn ending(&self, item: &model::Item) -> Option<boardui::Ending> {
+        let name = match item {
+            model::Item::Claude { title, .. } => title.clone(),
+            model::Item::Terminal { name, .. } => name.clone(),
+            model::Item::Mr { title, .. } | model::Item::Ticket { title, .. } => format!("the Claude on {title}"),
+            model::Item::Label { name, .. } => format!("{name}'s lead"),
+            _ => return None,
+        };
+        let session = match item {
+            model::Item::Claude { id, .. } => Some(id),
+            model::Item::Mr { agent: Some(w), .. } | model::Item::Ticket { agent: Some(w), .. } | model::Item::Label { lead: Some(w), .. } => {
+                if w.agent.is_some() {
+                    return None;
+                }
+                w.session.as_ref()
+            }
+            _ => None,
+        };
+        let pid = session.and_then(|id| self.sessions.iter().find(|s| s.id == *id)).and_then(|s| s.pid);
+        let how = match (self.agent_of(item), pid) {
+            (Some(a), _) => boardui::End::Terminal(a.address.clone()),
+            (None, Some(pid)) => boardui::End::Process(pid),
+            (None, None) => return None,
+        };
+        Some(boardui::Ending { name, how })
+    }
+
+    /// Ends the Claude off the UI thread; the note says how it went.
+    fn end(&mut self, e: boardui::Ending) {
+        self.note = Some(format!("ending {}…", e.name));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let ended = match &e.how {
+                boardui::End::Terminal(address) => terminal::end(address),
+                boardui::End::Process(pid) => claude::end(*pid),
+            };
+            tx.send(Msg::Asked(match ended {
+                Ok(()) => format!("{} ended", e.name),
+                Err(err) => format!("{} not ended: {err}", e.name),
+            }))
+        });
+    }
+
+    /// What a Claude on `item`'s row is tied to it by (terminal::tie): an
+    /// MR's branch, a ticket's key, a project's page; none for other rows.
+    fn tie_of(&self, item: &model::Item) -> Option<String> {
+        match item {
+            model::Item::Mr { iid, .. } => self.snap.mr(*iid).map(|m| m.source.clone()),
+            model::Item::Ticket { id, .. } => model::key(id),
+            model::Item::Label { name, .. } => self.tickets.iter().find(|t| t.project == *name).map(|t| t.project_url.clone()),
+            _ => None,
+        }
+    }
+
+    /// A new Claude for the row, and its folder in words for the panel: on a
+    /// project's name, its lead; else one told the row's MR or ticket, in the
+    /// swarm's clone for its ticket when there is one, else in ot's checkout.
+    fn new_claude(&self) -> Result<(terminal::Start, String), String> {
+        let briefly = format!("The user hasn't read it. Say where it stands in two plain lines, what is next and whether anything waits on them, then wait for them. {PLAIN}");
+        // `on` ties it to the row: the MR's branch, or the ticket's key. What
+        // it is on goes out of sight; you see only the question.
+        let item = self.view.item(&self.board);
+        let on = item.and_then(|i| self.tie_of(i));
+        let (key, on, system, prompt) = match item {
+            Some(model::Item::Label { name, .. }) => return self.new_lead(name),
+            Some(model::Item::Mr { iid, branch, ticket, .. }) => {
+                let t = ticket.as_ref().and_then(|id| self.tickets.iter().find(|t| t.id == *id));
+                let of = t.map_or(String::new(), |t| format!(", for {} {}", t.id, t.title));
+                let key = ticket.as_deref().and_then(model::key).or_else(|| model::key(branch));
+                let mr = model::bang(*iid);
+                // What you send from a review names files as ot://<iid>/<path>.
+                let tree = tilde(&cache::review_tree(&self.cfg.project));
+                let files = format!(
+                    "A path like ot://{iid}/<file> is that file in this MR. ot's review checkout, {tree}, holds the MR while the user reviews it, but moves to whichever MR they open next; otherwise read it with git fetch origin {branch} and git show origin/{branch}:<file>."
+                );
+                (key, on, Some(format!("You're on MR {mr} ({branch}){of}. {files} {briefly}")), Some(format!("Where does {branch} stand?")))
+            }
+            Some(model::Item::Ticket { id, title, .. }) => {
+                let system = format!("You're on {id} {title}, which has no MR yet. {briefly}");
+                (model::key(id), on, Some(system), Some(format!("Where does {title} stand?")))
+            }
+            _ => (None, None, None, None),
+        };
+        let clone = key.as_ref().map(|k| home().join("ot-slots").join(k)).filter(|p| p.is_dir());
+        let (cwd, place) = match clone {
+            Some(c) => {
+                let place = format!("in its clone, {}", tilde(&c));
+                (c, place)
+            }
+            None => self.here()?,
+        };
+        let name = key.filter(|k| !self.agents.iter().any(|a| a.name == *k));
+        Ok((terminal::Start { name, on, cwd, machine: None, system, prompt }, place))
+    }
+
+    /// The lead of the project named `project`, on the machine its swarm runs
+    /// on, named as the swarm names leads, and tied to the project by its page.
+    fn new_lead(&self, project: &str) -> Result<(terminal::Start, String), String> {
+        let url = self.tickets.iter().find(|t| t.project == project).map(|t| t.project_url.clone()).ok_or("none of its tickets is yours")?;
+        let swarm = self.swarms.iter().find(|s| s.url == url);
+        let prompt = format!("Where does {project} stand?");
+        let next = "Read the project and its tickets, then tell the user in a few plain lines where it stands and whether anything waits on them, and wait for them.";
+        let system = match swarm {
+            Some(s) => format!(
+                "You lead the Linear project {project} ({0}). Its plan is ~/ot-slots/.swarm/{0}.json, with briefs and notes in ~/ot-slots/.swarm/{0}/. {next}",
+                s.project
+            ),
+            None => format!("You lead the Linear project {project}, {url}. {next}"),
+        };
+        let name = swarm.map(|s| format!("lead-{}", s.project.to_lowercase())).filter(|n| !self.agents.iter().any(|a| a.name == *n));
+        // Where its chains run, so it reaches their clones.
+        let remote = swarm.and_then(|s| s.chains.iter().find(|c| !c.machine.is_empty()));
+        let (cwd, machine, place) = match remote {
+            Some(c) => {
+                let home = Path::new(&c.worktree).parent().and_then(Path::parent).ok_or("its plan names no clone")?;
+                (home.join(swarm::CREW_CHECKOUT), Some(c.machine.clone()), format!("on {}", c.machine))
+            }
+            None => {
+                let (cwd, place) = self.here()?;
+                (cwd, None, place)
+            }
+        };
+        Ok((terminal::Start { name, on: Some(url), cwd, machine, system: Some(system), prompt: Some(prompt) }, place))
+    }
+
+    /// ot's checkout, and it in words.
+    fn here(&self) -> Result<(PathBuf, String), String> {
+        let here = std::env::current_dir().map_err(|e| e.to_string())?;
+        let on = if self.snap.here.is_empty() { "a detached HEAD".to_string() } else { self.snap.here.clone() };
+        let place = format!("in your checkout, {} on {on}", tilde(&here));
+        Ok((here, place))
+    }
+
+    /// The Claude that has the row: the one on it, else the agent of the
+    /// swarm chain that built its ticket and has moved up the chain since.
+    fn row_claude(&self) -> Option<&terminal::Agent> {
+        self.picked_agent().or_else(|| {
+            let id = match self.view.item(&self.board)? {
+                model::Item::Mr { ticket, .. } => ticket.as_deref()?,
+                model::Item::Ticket { id, .. } => id,
+                _ => return None,
+            };
+            let name = swarm::builder(&self.swarms, id)?;
+            self.agents.iter().find(|a| a.name == name)
+        })
+    }
+
+    /// The first time this run Rex finds crew down with Claudes recorded,
+    /// asks which come back; the board waits behind the question.
+    fn ask_revive(&mut self) {
+        if self.revive_asked || !self.unreached.iter().any(|m| m == swarm::CREW) {
+            return;
+        }
+        self.revive_asked = true;
+        let lost = swarm::lost();
+        if !lost.is_empty() && matches!(self.view.mode, Mode::Board) {
+            self.view.mode = Mode::Revive { lost: lost.into_iter().map(|l| (l, true)).collect(), at: 0 };
+        }
+    }
+
+    /// Starts crew with only `names` back, out of sight, so the board stays
+    /// yours while it boots.
+    fn revive(&mut self, names: Vec<String>) {
+        if names.is_empty() {
+            self.note = Some("none picked; crew stays down".into());
+            return;
+        }
+        self.waking = true;
+        self.note = Some(format!("starting crew with {}", names.join(", ")));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || tx.send(Msg::Woke(swarm::wake_only(&names))));
+    }
+
+    /// The link of an MR's or a ticket's row, for copying.
+    fn link_of(&self, pick: &Pick) -> Option<String> {
+        match pick {
+            Pick::Mr(iid) => self.snap.mr(*iid).map(|m| m.url.clone()),
+            Pick::Ticket(id) => self.tickets.iter().find(|t| t.id == *id).map(|t| t.url.clone()),
+            _ => None,
+        }
     }
 
     fn picked_ticket(&self) -> Option<&model::Ticket> {
@@ -931,9 +1343,50 @@ impl App {
     }
 }
 
+/// Whether Claude has finished `mr`'s tour, what it raises too.
+fn told(mr: &Mr) -> bool {
+    matches!(mr.tour, Some(model::Toured::Read | model::Toured::Unread))
+}
+
+/// How a Claude ot starts talks to you, out of sight in its system prompt.
+const PLAIN: &str = "Write for someone who has never seen this work. Name each piece of work by what it does for the people who use it, never by its ticket or MR number alone; a number goes in parentheses after the name, at most once. Explain every term they may not know (a vendor's feature, the team's own names for things) in plain words the first time, or don't use it. No file or function names unless they ask.";
+
+/// `start` on the crew VM, in its ~/project unless it runs elsewhere already,
+/// and named, as the VM's keeper resumes only named Claudes after a restart.
+fn on_crew(mut start: terminal::Start, agents: &[terminal::Agent]) -> terminal::Start {
+    if start.machine.is_none() {
+        // A relative folder is from that machine's home.
+        start.cwd = PathBuf::from(swarm::CREW_CHECKOUT);
+        start.machine = Some(swarm::CREW.into());
+    }
+    if start.name.is_none() {
+        start.name = (1..).map(terminal::placeholder).find(|n| !agents.iter().any(|a| a.name == *n));
+    }
+    start
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
+
+/// `p` as you'd type it, under ~ when it is in your home.
+fn tilde(p: &Path) -> String {
+    match p.strip_prefix(home()) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.display().to_string(),
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("float") && std::env::args().len() == 2 {
+        if let Err(e) = float::run() {
+            eprintln!("ot float: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().len() > 1 {
-        eprintln!("usage: ot\n  run it in a checkout whose origin is a GitLab project");
+        eprintln!("usage: ot [float]\n  run it in a checkout whose origin is a GitLab project");
         std::process::exit(2);
     }
     // Both git calls at once, since the first frame waits on them.
@@ -959,13 +1412,35 @@ fn main() {
     let mut term = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableFocusChange, EnableBracketedPaste);
     let result = run(&mut term, &mut app, rx);
+    terminal::report(&terminal::Report::Quiet);
     let _ = execute!(std::io::stdout(), DisableFocusChange, DisableBracketedPaste);
     ratatui::restore();
     let _ = std::fs::remove_dir_all(nvim::scratch());
-    if let Err(e) = result {
-        eprintln!("ot: {e}");
-        std::process::exit(1);
+    match result {
+        Ok(End::Quit) => {}
+        // The new build in its place, as if you had quit and run ot again.
+        Ok(End::NewBuild) => {
+            let e = std::os::unix::process::CommandExt::exec(&mut Command::new(std::env::current_exe().unwrap_or_else(|_| "ot".into())));
+            eprintln!("ot: {e}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("ot: {e}");
+            std::process::exit(1);
+        }
     }
+}
+
+/// Why the board ended.
+enum End {
+    Quit,
+    /// ot's file was replaced by a new build while nothing was under way.
+    NewBuild,
+}
+
+/// When ot's own file was last written, which a new build changes.
+fn built() -> Option<std::time::SystemTime> {
+    std::env::current_exe().ok()?.metadata().ok()?.modified().ok()
 }
 
 /// The input thread lends the terminal out (to nvim) on request: it says it
@@ -1000,16 +1475,19 @@ fn run(
     term: &mut ratatui::DefaultTerminal,
     app: &mut App,
     rx: Receiver<Msg>,
-) -> std::io::Result<()> {
+) -> std::io::Result<End> {
+    let started = built();
     app.refresh();
     draw(term, app)?;
     let (lend, lent) = mpsc::channel();
     let tx = app.tx.clone();
     std::thread::spawn(move || input(tx, lent));
     watch_claude(app.tx.clone());
-    let tx = app.tx.clone();
-    hc::watch(move |agents| {
-        let _ = tx.send(Msg::Hc(agents));
+    nvim::warm();
+    let (tx, tabs) = (app.tx.clone(), cache::tab_name_dir(&app.cfg.project));
+    terminal::watch(move |agents, unreached| {
+        tabname::name(&agents, &tabs);
+        let _ = tx.send(Msg::Terminals(agents, unreached, swarm::read()));
     });
     // Read once a run: who works here changes slower than ot restarts.
     if let Some(token) = app.cfg.slack_token.clone() {
@@ -1031,7 +1509,7 @@ fn run(
         let mut msgs: Vec<Msg> = match rx.recv_timeout(wait) {
             Ok(m) => vec![m],
             Err(RecvTimeoutError::Timeout) => vec![],
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Disconnected) => return Ok(End::Quit),
         };
         // Everything already waiting is handled before the next frame, so a
         // burst of keys costs one draw.
@@ -1043,9 +1521,20 @@ fn run(
         for m in msgs {
             match m {
                 Msg::Fetched(answer) => app.on_fetched(answer),
+                Msg::Filled(answer) => app.on_filled(answer),
                 Msg::Claude(sessions) => app.on_sessions(sessions),
-                Msg::Hc(agents) => {
-                    app.agents = agents;
+                Msg::Terminals(agents, unreached, swarms) => {
+                    (app.agents, app.unreached, app.swarms) = (agents, unreached, swarms);
+                    app.rebuild();
+                    app.ask_revive();
+                }
+                Msg::Woke(went) => {
+                    app.waking = false;
+                    app.note = Some(match went {
+                        Ok(()) => "crew is up".into(),
+                        Err(e) => format!("crew didn't start: {e}"),
+                    });
+                    app.agents = terminal::agents();
                     app.rebuild();
                 }
                 Msg::Found { query, hits } => app.on_found(&query, hits),
@@ -1060,15 +1549,22 @@ fn run(
                 Msg::Judged { read, result } => app.on_judged(read, result),
                 Msg::Brief { worker, result } => app.on_brief(worker, result),
                 Msg::Asked(how) => app.note = Some(how),
+                Msg::Told { mark, how } => {
+                    app.telling.remove(&mark);
+                    app.note = Some(how);
+                    app.read_tours();
+                }
                 Msg::Described { iid, result } => app.on_described(iid, result),
                 Msg::Slack(Ok(emails)) => app.slack = emails,
-                Msg::Slack(Err(e)) => app.note = Some(format!("c can't complete from Slack: {e}")),
+                // Completion falls back on the board's names: nothing for you to do about it.
+                Msg::Slack(Err(_)) => {}
                 Msg::Members(Ok(names)) => app.members = names,
-                Msg::Members(Err(e)) => app.note = Some(format!("a completes only from the board: {e}")),
+                Msg::Members(Err(_)) => {}
                 Msg::Tickets(answer) => app.on_tickets(answer),
                 Msg::Checkout { went, change, owner } => app.on_checkout(went, change, owner),
                 Msg::Term(Event::FocusGained) => {
                     app.focused = true;
+                    app.unseen.clear();
                     app.refresh();
                 }
                 Msg::Term(Event::FocusLost) => app.focused = false,
@@ -1077,15 +1573,55 @@ fn run(
                     if let Some((screen, places)) = app.places() {
                         cache::pressed(screen, &name, keys::act(&name, &places));
                     }
-                    match key(app, &name) {
-                        Next::Stay => {}
-                        Next::Quit => return Ok(()),
-                        Next::Review(open) => review_in_nvim(term, &lend, app, open),
-                        Next::Attach(agent) => match lend_terminal(term, &lend, hc::attach(&agent.address)) {
-                            Ok(left) if left.success() => {}
-                            Ok(_) => app.note = Some(format!("hc couldn't attach to {}", agent.name)),
-                            Err(e) => app.note = Some(e),
-                        },
+                    let mut next = key(app, &name);
+                    loop {
+                        next = match next {
+                            Next::Stay => break,
+                            Next::Quit => return Ok(End::Quit),
+                            Next::Review(open) => {
+                                review_in_nvim(term, &lend, app, open);
+                                break;
+                            }
+                            Next::InCheckout(mr, tool) => {
+                                app.note = Some(format!("moving the review checkout to {}…", bang(mr.iid)));
+                                draw(term, app)?;
+                                in_checkout(term, &lend, app, &mr, tool);
+                                break;
+                            }
+                            Next::Attach(agent) => {
+                                // Rex shows it in ot's place, so it counts as read once shown.
+                                let shown = terminal::show(&agent.address);
+                                if app.pasting.is_none() {
+                                    app.pasting = terminal::ssh_target(terminal::machine(&agent.address)).and_then(clipboard::mirror);
+                                }
+                                match shown {
+                                    Ok(()) => {
+                                        app.last_attached = Some(agent.clone());
+                                        app.saw(model::seen_keys(&agent, &app.sessions, &app.agents));
+                                    }
+                                    Err(e) => app.note = Some(format!("couldn't show {}: {e}", agent.name)),
+                                }
+                                break;
+                            }
+                            Next::Wake(_) if app.waking => {
+                                app.note = Some("crew is still starting".into());
+                                break;
+                            }
+                            Next::Wake(act) => match lend_terminal(term, &lend, swarm::wake(), Uses::Lines) {
+                                // Its agents came back with it, the lead among them.
+                                Ok(up) if up.success() => {
+                                    app.agents = terminal::agents();
+                                    app.unreached.clear();
+                                    app.rebuild();
+                                    board_act(app, act)
+                                }
+                                Ok(_) => break,
+                                Err(e) => {
+                                    app.note = Some(e);
+                                    break;
+                                }
+                            },
+                        }
                     }
                 }
                 Msg::Term(Event::Paste(text)) => pasted(app, &text),
@@ -1094,6 +1630,12 @@ fn run(
         }
         app.brief();
         app.tell();
+        app.report();
+        // A build lands as one write; a second's quiet after it, it is whole.
+        let settled = built().is_some_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() >= 1));
+        if built() != started && settled && app.at_rest() {
+            return Ok(End::NewBuild);
+        }
         draw(term, app)?;
     }
 }
@@ -1106,12 +1648,39 @@ fn review_in_nvim(
     app: &mut App,
     open: nvim::Open,
 ) {
-    if let Err(e) = lend_terminal(term, lend, nvim::command(&open)) {
+    // The cursor is still on the MR: ctrl+\ in the review takes you to the
+    // Claude ␣cc would, pasting images as an attach from the board does.
+    let claude = app.row_claude().map(|a| a.address.clone());
+    let _pasting = claude.as_deref().and_then(|a| terminal::ssh_target(terminal::machine(a))).and_then(clipboard::mirror);
+    if let Err(e) = lend_terminal(term, lend, nvim::command(&open, claude.as_deref()), Uses::Screen) {
         app.note = Some(e);
     }
     app.server.end(open);
+    nvim::warm();
+    app.read_tours();
     // However nvim was left (:wq, a crash), a change of yours it leaves in
     // the checkout is asked about here.
+    app.checkout(None);
+    app.refresh();
+}
+
+/// Your nvim (with no ot plugin) or shell in the review checkout at the
+/// MR's head, which has the terminal until it exits; an edit it leaves is
+/// asked about as the review's is.
+fn in_checkout(term: &mut ratatui::DefaultTerminal, lend: &Sender<Lend>, app: &mut App, mr: &Mr, tool: Tool) {
+    app.note = None;
+    let ran = nvim::at_head(&app.cfg.project, mr).and_then(|tree| {
+        let (program, args, uses): (String, &[&str], Uses) = match tool {
+            Tool::Nvim => ("nvim".into(), &["."], Uses::Screen),
+            Tool::Shell => (std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()), &[], Uses::Lines),
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(args).current_dir(tree);
+        lend_terminal(term, lend, cmd, uses)
+    });
+    if let Err(e) = ran {
+        app.note = Some(e);
+    }
     app.checkout(None);
     app.refresh();
 }
@@ -1126,11 +1695,22 @@ fn key(app: &mut App, name: &str) -> Next {
     let Some((_, places)) = app.places() else {
         match &app.shown {
             Shown::Music(_) => search_typed(app, name),
-            _ => answer(app, name),
+            _ => return answer(app, name),
         }
         return Next::Stay;
     };
-    let Some(act) = keys::act(name, &places) else {
+    // space starts a key the board's menu shows the rest of (keys::next);
+    // esc, or a key nothing follows, leaves it.
+    let typed = match app.view.leader.take() {
+        Some(_) if name == "esc" => return Next::Stay,
+        Some(typed) => format!("{typed}{name}"),
+        None if name == "space" && !keys::next(keys::LEADER, &places).is_empty() => keys::LEADER.to_string(),
+        None => name.to_string(),
+    };
+    let Some(act) = keys::act(&typed, &places) else {
+        if !keys::next(&typed, &places).is_empty() {
+            app.view.leader = Some(typed);
+        }
         return Next::Stay;
     };
     match &app.shown {
@@ -1150,7 +1730,7 @@ fn pasted(app: &mut App, text: &str) {
             musicui::Search::Typing(typed) => typed,
             _ => return,
         },
-        (Shown::Board, Mode::Tell { text, .. } | Mode::Note { text, .. } | Mode::Message(_, text)) => text,
+        (Shown::Board, Mode::Tell { text, .. } | Mode::Rename { text, .. } | Mode::Group { text, .. } | Mode::Note { text, .. } | Mode::Message(_, text)) => text,
         (Shown::Board, Mode::Typing(t)) => {
             t.cycling = None;
             &mut t.text
@@ -1231,13 +1811,18 @@ fn session_act(app: &mut App, act: Act) {
         Act::PageUp => view.page(-1),
         Act::Top => view.top(),
         Act::Bottom => view.bottom(),
-        Act::Leave => app.shown = Shown::Board,
+        Act::Leave => {
+            // What you read is read.
+            if let Shown::Session { id, agent, .. } = std::mem::replace(&mut app.shown, Shown::Board) {
+                app.saw(vec![agent.map_or(id.clone(), |a| format!("{id}/{a}"))]);
+            }
+        }
         _ => {}
     }
 }
 
 /// A key for what the board is asking or taking as text.
-fn answer(app: &mut App, name: &str) {
+fn answer(app: &mut App, name: &str) -> Next {
     match std::mem::take(&mut app.view.mode) {
         Mode::Board => {}
         // Any key leaves the keys' screen.
@@ -1346,7 +1931,7 @@ fn answer(app: &mut App, name: &str) {
                     app.note = Some(format!("sending to {}, once nobody is typing there…", to.name));
                     let tx = app.tx.clone();
                     std::thread::spawn(move || {
-                        let how = match hc::send(&to.address, &text) {
+                        let how = match terminal::send(&to.address, &text) {
                             Ok(()) => format!("sent to {}", to.name),
                             Err(e) => format!("not sent to {}: {e}", to.name),
                         };
@@ -1359,13 +1944,146 @@ fn answer(app: &mut App, name: &str) {
                 }
             }
         }
+        Mode::Group { iids, mut text } => match name {
+            "esc" => {}
+            "tab" => {
+                let typed = text.to_lowercase();
+                if let Some(g) = app.snap.groups.values().filter(|g| g.to_lowercase().starts_with(&typed)).min() {
+                    text = g.clone();
+                }
+                app.view.mode = Mode::Group { iids, text };
+            }
+            "enter" => {
+                let group = Some(text.trim().to_string()).filter(|g| !g.is_empty());
+                // The board takes the groups now; the next fetch reads them back.
+                for i in &iids {
+                    match &group {
+                        Some(g) => app.snap.groups.insert(*i, g.clone()),
+                        None => app.snap.groups.remove(i),
+                    };
+                }
+                app.rebuild();
+                let (gitlab, tx) = (app.gitlab.clone(), app.tx.clone());
+                std::thread::spawn(move || {
+                    let n = iids.len();
+                    let how = match gitlab.get().and_then(|gl| gl.file(&iids, group.as_deref())) {
+                        Ok(()) => format!("filed {n} MR{} {}", if n == 1 { "" } else { "s" }, group.map_or("out of any group".into(), |g| format!("in {g}"))),
+                        Err(e) => format!("couldn't file them: {e}"),
+                    };
+                    let _ = tx.send(Msg::Asked(how));
+                });
+            }
+            _ => {
+                keys::edit(&mut text, name);
+                app.view.mode = Mode::Group { iids, text };
+            }
+        },
+        Mode::Rename { to, mut text } => match name {
+            "esc" => {}
+            "enter" => {
+                // The row takes the name now; Rex's next read says if it didn't stick.
+                if let Some(a) = app.agents.iter_mut().find(|a| a.address == to.address).filter(|_| !text.trim().is_empty()) {
+                    a.name = text.trim().to_string();
+                    app.rebuild();
+                }
+                let tx = app.tx.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = terminal::rename(&to.address, &text) {
+                        let _ = tx.send(Msg::Asked(format!("couldn't rename {}: {e}", to.name)));
+                    }
+                });
+            }
+            _ => {
+                keys::edit(&mut text, name);
+                app.view.mode = Mode::Rename { to, text };
+            }
+        },
+        Mode::Flash { mut text } => {
+            let jump = |app: &mut App, pick: Pick| {
+                app.view.at = Some(pick);
+                app.view.settle(&app.board);
+            };
+            let labels = boardui::flash(&app.view, &app.board, &text);
+            match name {
+                "esc" => {}
+                "enter" => {
+                    if let Some((pick, _)) = labels.first().cloned() {
+                        jump(app, pick);
+                    }
+                }
+                "backspace" => {
+                    text.pop();
+                    app.view.mode = Mode::Flash { text };
+                }
+                _ => match labels.iter().find(|(_, c)| c.to_string() == name) {
+                    Some((pick, _)) => jump(app, pick.clone()),
+                    None => {
+                        if keys::edit(&mut text, name) {
+                            // A name nothing has stops, as flash does.
+                            if boardui::flash(&app.view, &app.board, &text).is_empty() {
+                                app.note = Some(format!("no row is called {text}"));
+                                return Next::Stay;
+                            }
+                        }
+                        app.view.mode = Mode::Flash { text };
+                    }
+                },
+            }
+        }
+        Mode::Find { search, mut text, mut at, found, tie } => {
+            let hits = boardui::matching(&found, search, &text);
+            match name {
+                "esc" => return Next::Stay,
+                "enter" if tie.is_some() => {
+                    let (Some(a), Some(boardui::Hit::Row(pick))) = (tie, hits.get(at).map(|(f, _)| f.hit.clone())) else {
+                        return Next::Stay;
+                    };
+                    let Some(on) = boardui::item_at(&app.board, &pick).and_then(|i| app.tie_of(i)) else {
+                        return Next::Stay;
+                    };
+                    // The row takes it now; Rex's next read says if it didn't stick.
+                    if let Some(b) = app.agents.iter_mut().find(|b| b.address == a.address) {
+                        b.on = on.clone();
+                        app.rebuild();
+                    }
+                    let tx = app.tx.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = terminal::tie(&a.address, &on) {
+                            let _ = tx.send(Msg::Asked(format!("couldn't move {}: {e}", a.name)));
+                        }
+                    });
+                    return Next::Stay;
+                }
+                "enter" => {
+                    let hit = hits.get(at).map(|(f, _)| f.hit.clone());
+                    return match hit {
+                        Some(boardui::Hit::Row(pick)) => {
+                            app.view.reveal(&app.board, pick);
+                            app.last_find = Some((search, text));
+                            Next::Stay
+                        }
+                        // A key's act, on the row the cursor is on.
+                        Some(boardui::Hit::Act(act)) => board_act(app, act),
+                        None => Next::Stay,
+                    };
+                }
+                "down" | "ctrl-n" | "tab" => at = (at + 1).min(hits.len().saturating_sub(1)),
+                "up" | "ctrl-p" => at = at.saturating_sub(1),
+                _ => {
+                    if keys::edit(&mut text, name) {
+                        at = 0;
+                    }
+                }
+            }
+            app.view.mode = Mode::Find { search, text, at, found, tie };
+        }
         Mode::Stop(to) => {
             match name {
                 "y" => {
                     app.note = Some(format!("stopping {}…", to.name));
                     let tx = app.tx.clone();
                     std::thread::spawn(move || {
-                        let how = match hc::interrupt(&to.address) {
+                        let how = match terminal::interrupt(&to.address) {
                             Ok(true) => format!("{} stopped", to.name),
                             Ok(false) => format!("{} is still working", to.name),
                             Err(e) => format!("{} not stopped: {e}", to.name),
@@ -1377,7 +2095,26 @@ fn answer(app: &mut App, name: &str) {
                 _ => app.view.mode = Mode::Stop(to),
             }
         }
+        Mode::End(e) => match name {
+            "y" => app.end(e),
+            "n" | "esc" => {}
+            _ => app.view.mode = Mode::End(e),
+        },
+        Mode::Revive { mut lost, at } => match name {
+            "enter" => app.revive(lost.into_iter().filter(|(_, on)| *on).map(|(l, _)| l.name).collect()),
+            "esc" => app.note = Some("crew stays down; space c r starts it with everyone".into()),
+            "space" => {
+                if let Some((_, on)) = lost.get_mut(at) {
+                    *on = !*on;
+                }
+                app.view.mode = Mode::Revive { lost, at };
+            }
+            "down" | "j" => app.view.mode = Mode::Revive { at: (at + 1).min(lost.len() - 1), lost },
+            "up" | "k" => app.view.mode = Mode::Revive { at: at.saturating_sub(1), lost },
+            _ => app.view.mode = Mode::Revive { lost, at },
+        },
     }
+    Next::Stay
 }
 
 /// The board's keys on the row the cursor is on.
@@ -1388,12 +2125,56 @@ fn board_act(app: &mut App, act: Act) -> Next {
         Act::Up => app.view.step(b, -1),
         Act::Top => app.view.top(b),
         Act::Bottom => app.view.bottom(b),
+        // V again keeps the range as marks, so v can then let rows of it go.
+        Act::Visual if app.view.visual.is_some() => {
+            app.view.marked = app.view.selected(b);
+            app.view.visual = None;
+        }
+        Act::Visual => app.view.visual = app.view.at.clone(),
+        Act::Mark => {
+            if let Some(p) = app.view.at.clone() {
+                match app.view.marked.iter().position(|m| *m == p) {
+                    Some(i) => drop(app.view.marked.remove(i)),
+                    None => app.view.marked.push(p),
+                }
+                app.view.step(b, 1);
+            }
+        }
+        Act::Unselect => {
+            app.view.visual = None;
+            app.view.marked.clear();
+        }
+        Act::Copy => {
+            let picks = app.view.selected(b);
+            let links: Vec<String> = picks.iter().filter_map(|p| app.link_of(p)).collect();
+            app.note = Some(format!("copied {} link{}", links.len(), if links.len() == 1 { "" } else { "s" }));
+            off_thread("pbcopy", &[], links.join("\n"));
+            app.view.visual = None;
+            app.view.marked.clear();
+        }
+        Act::Group => {
+            let iids: Vec<u64> = app.view.selected(b).iter().filter_map(|p| if let Pick::Mr(i) = p { Some(*i) } else { None }).collect();
+            app.view.visual = None;
+            app.view.marked.clear();
+            match iids.is_empty() {
+                true => app.note = Some("no MRs selected".into()),
+                false => app.view.mode = Mode::Group { iids, text: String::new() },
+            }
+        }
         Act::Unfold => app.view.fold_open = true,
         Act::Fold => app.view.fold_open = false,
+        Act::FoldProject => {
+            app.view.fold(b);
+            app.keep_folded();
+        }
+        Act::UnfoldProject => {
+            app.view.unfold(b);
+            app.keep_folded();
+        }
         // On a row whose rebase is ready, or that its landing says is
         // ready to merge, enter asks about that instead.
-        Act::Review | Act::Tour => {
-            if act == Act::Review && app.picked().map(|mr| mr.iid).is_some_and(|iid| app.ask(iid) || app.ask_landing(iid)) {
+        Act::Review => {
+            if app.picked().map(|mr| mr.iid).is_some_and(|iid| app.ask(iid) || app.ask_landing(iid)) {
                 return Next::Stay;
             }
             if let Some(mr) = app.picked().cloned() {
@@ -1402,12 +2183,35 @@ fn board_act(app: &mut App, act: Act) -> Next {
                     &app.server,
                     &app.cfg.project,
                     &mr,
-                    &app.snap.me,
+                    tour::Stack::of(&app.snap, &app.was_on, &mr),
+                    model::drives(&mr, &app.snap.me, &app.cfg.rules),
                     app.gitlab.clone(),
                     app.reviews_opened,
-                    act == Act::Tour,
                 ));
             }
+        }
+        Act::Edit | Act::Shell => {
+            if let Some(mr) = app.picked().cloned() {
+                let tool = if act == Act::Edit { Tool::Nvim } else { Tool::Shell };
+                return Next::InCheckout(mr, tool);
+            }
+        }
+        Act::Tour | Act::Retour => {
+            let mrs = app.picked_mrs();
+            // Kept as marks, so Y can copy these once they are told.
+            app.view.marked = app.view.selected(b);
+            app.view.visual = None;
+            app.tour(mrs, act == Act::Retour);
+        }
+        Act::CopyRaised => {
+            let mrs = app.picked_mrs();
+            if !mrs.iter().any(told) {
+                app.note = Some("no finished tour among the selected MRs; t tours them".into());
+                return Next::Stay;
+            }
+            app.view.visual = None;
+            app.view.marked.clear();
+            app.copy_raised(mrs);
         }
         Act::Music => app.shown = Shown::Music(musicui::View::default()),
         Act::Read => {
@@ -1429,9 +2233,98 @@ fn board_act(app: &mut App, act: Act) -> Next {
                 app.view.mode = Mode::Tell { to: a.clone(), text: String::new() };
             }
         }
+        Act::Rename => {
+            if let Some(a) = app.picked_agent() {
+                app.view.mode = Mode::Rename { to: a.clone(), text: a.name.clone() };
+            }
+        }
+        Act::Tie => {
+            if let Some(a) = app.picked_agent().cloned() {
+                let found = boardui::findable(&app.board, &app.snap, &app.tickets, &app.sessions)
+                    .into_iter()
+                    .filter(|f| matches!(&f.hit, boardui::Hit::Row(p) if boardui::item_at(&app.board, p).and_then(|i| app.tie_of(i)).is_some()))
+                    .collect();
+                app.view.mode = Mode::Find { search: boardui::Search::Name, text: String::new(), at: 0, found, tie: Some(a) };
+            }
+        }
         Act::Stop => {
             if let Some(a) = app.picked_agent() {
                 app.view.mode = Mode::Stop(a.clone());
+            }
+        }
+        Act::End => {
+            if let Some(e) = app.view.item(&app.board).and_then(|item| app.ending(item)) {
+                app.view.mode = Mode::End(e);
+            }
+        }
+        Act::Claude => {
+            if let Some(a) = app.row_claude() {
+                return Next::Attach(a.clone());
+            }
+            match app.new_claude() {
+                Ok((start, _)) if start.machine.as_deref().is_some_and(|m| !terminal::reaches(m)) => return Next::Wake(Act::Claude),
+                Ok((start, _)) => match terminal::start(&start) {
+                    Ok(a) => return Next::Attach(a),
+                    Err(e) => app.note = Some(format!("no new Claude: {e}")),
+                },
+                Err(e) => app.note = Some(format!("no new Claude: {e}")),
+            }
+        }
+        Act::Flash => app.view.mode = Mode::Flash { text: String::new() },
+        Act::ToggleRead => {
+            if let Some((key, state)) = app.view.item(&app.board).and_then(model::Item::claude) {
+                if matches!(state, claude::State::Unread | claude::State::Marked) {
+                    app.saw(vec![key]);
+                } else {
+                    app.seen.unsee(key);
+                    let _ = cache::save_seen(&app.cfg.project, &app.seen);
+                    app.rebuild();
+                }
+            }
+        }
+        Act::Back => match &app.last_attached {
+            Some(a) if app.agents.iter().any(|b| b.address == a.address) => return Next::Attach(a.clone()),
+            Some(a) => app.note = Some(format!("{} is gone", a.name)),
+            None => app.note = Some("no Claude attached to yet: i on a row with one".into()),
+        },
+        Act::Find | Act::Grep => {
+            let search = if act == Act::Find { boardui::Search::Name } else { boardui::Search::Words };
+            let mut found = boardui::findable(&app.board, &app.snap, &app.tickets, &app.sessions);
+            // By name, what the cursor's row takes too, as a palette.
+            if search == boardui::Search::Name {
+                found.extend(boardui::actions(&app.view.places(&app.snap, &app.board)));
+            }
+            app.view.mode = Mode::Find { search, text: String::new(), at: 0, found, tie: None };
+        }
+        Act::NextSection | Act::PrevSection => app.view.section(&app.board, act == Act::NextSection),
+        Act::NextMatch | Act::PrevMatch => match app.last_find.clone() {
+            Some((search, text)) => {
+                let found = boardui::findable(&app.board, &app.snap, &app.tickets, &app.sessions);
+                match boardui::next_match(&app.board, &found, search, &text, app.view.at.as_ref(), act == Act::NextMatch) {
+                    Some(pick) => app.view.reveal(&app.board, pick),
+                    None => app.note = Some(format!("nothing matches {text} now")),
+                }
+            }
+            None => app.note = Some(format!("nothing searched yet: {} finds a row, {} greps them", keys::of(Act::Find, &[keys::Place::Board]), keys::of(Act::Grep, &[keys::Place::Board]))),
+        },
+        Act::OneOff => {
+            let start = app.here().map(|(cwd, _)| terminal::Start { name: None, on: None, cwd, machine: None, system: None, prompt: None });
+            match start.and_then(|s| terminal::start(&s)) {
+                Ok(a) => return Next::Attach(a),
+                Err(e) => app.note = Some(format!("no new Claude: {e}")),
+            }
+        }
+        Act::OnCrew => {
+            // Always a new one, so a row or project can have several; ␣cc and i reach the one it has.
+            let work = matches!(app.view.item(&app.board), Some(model::Item::Mr { .. } | model::Item::Ticket { .. } | model::Item::Label { .. }));
+            if !terminal::reaches(swarm::CREW) {
+                return Next::Wake(Act::OnCrew);
+            }
+            // Tied to the work row it starts on, so the row seats it; else a one-off.
+            let start = if work { app.new_claude().map(|(s, _)| s) } else { Ok(terminal::Start::default()) };
+            match start.and_then(|s| terminal::start(&on_crew(s, &app.agents))) {
+                Ok(a) => return Next::Attach(a),
+                Err(e) => app.note = Some(format!("no new Claude on crew: {e}")),
             }
         }
         Act::Agent => {
@@ -1493,7 +2386,11 @@ fn board_act(app: &mut App, act: Act) -> Next {
             }
         }
         Act::Web => {
-            let url = app.picked().map(|mr| &mr.url).or_else(|| app.picked_ticket().map(|t| &t.url));
+            let elsewhere = match &app.view.at {
+                Some(Pick::Elsewhere(url)) => Some(url),
+                _ => None,
+            };
+            let url = app.picked().map(|mr| &mr.url).or_else(|| app.picked_ticket().map(|t| &t.url)).or(elsewhere);
             if let Some(url) = url {
                 off_thread("open", &[url], String::new());
             }
@@ -1637,11 +2534,21 @@ fn off_thread(cmd: &str, args: &[&str], input: String) {
     });
 }
 
+/// How a program lent the terminal uses it.
+#[derive(Clone, Copy, PartialEq)]
+enum Uses {
+    /// It draws the whole screen, as nvim does.
+    Screen,
+    /// It prints lines you may scroll back through, as a shell does.
+    Lines,
+}
+
 /// The terminal is the command's until it exits; then the board's again.
 fn lend_terminal(
     term: &mut ratatui::DefaultTerminal,
     lend: &Sender<Lend>,
     mut cmd: Command,
+    uses: Uses,
 ) -> Result<std::process::ExitStatus, String> {
     let (parked, wait_parked) = mpsc::channel();
     let (give_back, back) = mpsc::channel();
@@ -1649,7 +2556,15 @@ fn lend_terminal(
         .map_err(|e| e.to_string())?;
     let _ = wait_parked.recv();
     let _ = execute!(std::io::stdout(), DisableFocusChange, DisableBracketedPaste);
-    ratatui::restore();
+    match uses {
+        // The board stays up until the program draws over it, so the shell's
+        // scrollback under ot never shows between the two.
+        Uses::Screen => {
+            let _ = execute!(std::io::stdout(), Show);
+            let _ = disable_raw_mode();
+        }
+        Uses::Lines => ratatui::restore(),
+    }
     let ran = cmd.status();
     let _ = enable_raw_mode();
     let _ = execute!(std::io::stdout(), EnterAlternateScreen, EnableFocusChange, EnableBracketedPaste);
@@ -1685,6 +2600,7 @@ fn draw(term: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<(
         _ => Cow::default(),
     };
     let landing = land::said(&app.landings, &app.snap, &app.cfg.rules);
+    let new_claude = if app.row_claude().is_some() { None } else { app.new_claude().ok().map(|(_, place)| place) };
     app.width = term.size().map_or(app.width, |s| s.width as usize);
     term.draw(|f| {
         let s = boardui::Screen {
@@ -1693,6 +2609,8 @@ fn draw(term: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<(
             rules: &app.cfg.rules,
             project: &app.cfg.project,
             stamp: &stamp,
+            offline: &app.unreached,
+            waking: app.waking,
             error: app.error.as_deref(),
             note: app.note.as_deref(),
             doing: &app.doing,
@@ -1703,6 +2621,7 @@ fn draw(term: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<(
             now: jiff::Timestamp::now().as_second(),
             playing: app.playing.as_ref(),
             hills: &app.hills,
+            new_claude: new_claude.as_deref(),
         };
         boardui::draw(f, &s, &mut app.view);
     })?;
@@ -1719,7 +2638,7 @@ fn watch_claude(tx: Sender<Msg>) {
         let mut reader = claude::Reader::default();
         let mut last = vec![];
         loop {
-            let found = reader.sessions(&git::worktrees(), jiff::Timestamp::now().as_second());
+            let found = reader.sessions(&git::worktrees());
             if found != last {
                 last = found.clone();
                 if tx.send(Msg::Claude(found)).is_err() {
@@ -1733,57 +2652,210 @@ fn watch_claude(tx: Sender<Msg>) {
 
 /// The thread that refreshes the board, asking GitLab and, with a key,
 /// Linear on a thread of its own, so a slow Linear never holds GitLab's
-/// answer up, then bringing your local main up to origin's. Each () asks
+/// answer up, then bringing your main, and crew's, up to origin's. Each () asks
 /// once; asks that pile up while one is out are answered by that one.
 fn fetcher(cfg: Config, gitlab: Shared, tx: Sender<Msg>) -> Sender<()> {
     let (fetches, asked) = mpsc::channel::<()>();
     std::thread::spawn(move || {
         while asked.recv().is_ok() {
             while asked.try_recv().is_ok() {}
-            if let Some(key) = cfg.linear_key.clone() {
+            let yours = cfg.linear_key.clone().map(|key| {
                 let (tx, since) = (tx.clone(), cfg.linear_since);
-                std::thread::spawn(move || tx.send(Msg::Tickets(linear::tickets(&key, since))));
-            }
-            let answer = gitlab.get().and_then(|g| snapshot(&cfg, &g));
-            let main = answer.as_ref().ok().map(|s| s.default_branch.clone());
-            if tx.send(Msg::Fetched(answer)).is_err() {
+                std::thread::spawn(move || {
+                    let answer = linear::tickets(&key, since);
+                    let _ = tx.send(Msg::Tickets(answer.clone()));
+                    answer
+                })
+            });
+            let (g, mut snap) = match gitlab.get().and_then(|g| snapshot(&cfg, &g).map(|s| (g, s))) {
+                Ok(answer) => answer,
+                Err(e) => match tx.send(Msg::Fetched(Err(e))) {
+                    Ok(()) => continue,
+                    Err(_) => break,
+                },
+            };
+            if tx.send(Msg::Fetched(Ok(snap.clone()))).is_err() {
                 break;
             }
-            // After the board has its answer, so it never waits on the fetch.
-            if let Some(main) = main {
-                git::forward(Path::new("."), &main);
+            forward_off_thread(&snap.default_branch);
+            if let (Some(yours), Some(key)) = (yours, cfg.linear_key.clone()) {
+                let ids = agent_ticket_ids(&cfg, &snap);
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let Ok(mut tickets) = yours.join().unwrap() else { return };
+                    let ids: Vec<String> = ids.into_iter().filter(|id| tickets.iter().all(|t| !t.id.eq_ignore_ascii_case(id))).collect();
+                    match linear::by_id(&key, &ids) {
+                        Ok(theirs) if !theirs.is_empty() => {
+                            tickets.extend(theirs);
+                            let _ = tx.send(Msg::Tickets(Ok(tickets)));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let _ = tx.send(Msg::Tickets(Err(e)));
+                        }
+                    }
+                });
             }
+            let filled = fill(&cfg, &g, &mut snap).map(|()| snap.mrs.clone());
+            if tx.send(Msg::Filled(filled)).is_err() {
+                break;
+            }
+            // A cache that can't be written costs the next launch its head start, nothing more.
+            let _ = cache::save(&cfg.project, &snap);
         }
     });
     fetches
 }
 
+/// The ticket ids ("AP-1733") the branches of your agents' open MRs name.
+fn agent_ticket_ids(cfg: &Config, snap: &Snapshot) -> Vec<String> {
+    let mut ids: Vec<String> = snap
+        .mrs
+        .iter()
+        .filter(|m| cfg.rules.agents.contains(&m.author))
+        .filter_map(|m| model::key(&m.source))
+        .map(|k| k.to_uppercase())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// What the board can show a moment late, asked after it is up: the sizes
+/// the cache didn't have, and which of your open threads wait on someone else.
+fn fill(cfg: &Config, gl: &gitlab::GitLab, snap: &mut Snapshot) -> Result<(), String> {
+    let me = snap.me.clone();
+    let talking: Vec<u64> = snap.mrs.iter().filter(|m| m.author == me && m.open_threads > 0).map(|m| m.iid).collect();
+    let (sized, waiting) = std::thread::scope(|s| {
+        let waiting: Vec<_> = talking
+            .iter()
+            .map(|&iid| {
+                let me = &me;
+                (iid, s.spawn(move || gl.threads_waiting(&cfg.project, iid, me)))
+            })
+            .collect();
+        let sized = gl.size(&cfg.project, &mut snap.mrs);
+        // One that can't be read counts as yours to answer.
+        let waiting: Vec<(u64, u32)> = waiting
+            .into_iter()
+            .map(|(iid, w)| (iid, w.join().ok().and_then(Result::ok).unwrap_or(0)))
+            .collect();
+        (sized, waiting)
+    });
+    for (iid, w) in waiting {
+        if let Some(m) = snap.mrs.iter_mut().find(|m| m.iid == iid) {
+            m.threads_waiting = w;
+        }
+    }
+    sized
+}
+
+/// Brings your main, and crew's, up to origin's, on a thread of its own so the
+/// next refresh never waits on it. One already going answers for this one.
+fn forward_off_thread(main: &str) {
+    static GOING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if GOING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let main = main.to_string();
+    std::thread::spawn(move || {
+        git::forward(Path::new("."), &main);
+        swarm::forward(&main);
+        GOING.store(false, std::sync::atomic::Ordering::Release);
+    });
+}
+
+/// GitLab can measure an MR's newest diff from a commit off its target,
+/// the branch it sat on before a rebase, and a review from that base shows
+/// every change the target got since (thousands of files for a few).
+/// Each such MR takes its newest diff measured from the target instead.
+fn mend_bases(cfg: &Config, gl: &gitlab::GitLab, mrs: &mut [Mr]) {
+    // On its target's tip base is start, and a start off the target never
+    // is: head doesn't have it after the rebase.
+    let suspects: Vec<usize> = (0..mrs.len()).filter(|&i| !mrs[i].start.is_empty() && mrs[i].start != mrs[i].base).collect();
+    let pairs: Vec<(&str, &str)> = suspects.iter().map(|&i| (mrs[i].start.as_str(), mrs[i].target.as_str())).collect();
+    let on = git::on_targets(Path::new("."), &pairs);
+    let off: Vec<usize> = suspects.into_iter().zip(on).filter(|(_, on)| !on).map(|(i, _)| i).collect();
+    for i in off {
+        let m = &mut mrs[i];
+        let Ok(versions) = gl.versions(&cfg.project, m.iid) else { continue };
+        let mine: Vec<_> = versions.into_iter().filter(|v| v.head == m.head).collect();
+        let pairs: Vec<(&str, &str)> = mine.iter().map(|v| (v.start.as_str(), m.target.as_str())).collect();
+        let on = git::on_targets(Path::new("."), &pairs);
+        if let Some(v) = mine.iter().zip(on).find(|(_, on)| *on).map(|(v, _)| v) {
+            (m.base, m.start) = (v.base.clone(), v.start.clone());
+        }
+    }
+}
+
 /// GitLab's answer with what local git knows added (the branch you are on,
 /// how old your MRs' bases are), and, with ot.deployJob set, yours that
-/// merged and production doesn't have yet; kept for the next launch.
+/// merged and production doesn't have yet, with what the cache knows lent;
+/// the tours it leaves nobody to read are forgotten.
 fn snapshot(cfg: &Config, gl: &gitlab::GitLab) -> Result<Snapshot, String> {
-    let mut snap = gl.snapshot(&cfg.project)?;
-    snap.here = git::branch();
-    let me = snap.me.clone();
-    let mine: Vec<&mut model::Mr> = snap.mrs.iter_mut().filter(|m| m.author == me).collect();
-    let pairs: Vec<(&str, &str)> = mine
-        .iter()
-        .map(|m| (m.head.as_str(), m.target.as_str()))
+    let known = cache::load(&cfg.project).unwrap_or_default();
+    // Asked alongside the board, from the main the last board named.
+    let guess = known.default_branch.as_str();
+    let job = cfg.rules.deploy_job.as_deref().filter(|_| !guess.is_empty());
+    let (board, guessed, elsewhere) = std::thread::scope(|s| {
+        let guessed = job.map(|job| s.spawn(move || gl.production(&cfg.project, guess, job)));
+        let elsewhere: Vec<_> = cfg.elsewhere.iter().map(|p| (p, s.spawn(move || gl.snapshot(p)))).collect();
+        let board = gl.snapshot(&cfg.project);
+        let elsewhere: Vec<_> = elsewhere.into_iter().map(|(p, e)| (p, e.join().unwrap())).collect();
+        (board, guessed.map(|g| g.join().unwrap()), elsewhere)
+    });
+    let mut snap = board?;
+    // A project that can't be read keeps the MRs the last board had of it.
+    snap.elsewhere = elsewhere
+        .into_iter()
+        .filter_map(|(p, e)| Some((p.clone(), e.map(|e| e.mrs).ok().or_else(|| known.elsewhere.get(p).cloned())?)))
         .collect();
-    let ages = git::split_ages(&pairs);
-    for (m, age) in mine.into_iter().zip(ages) {
+    mend_bases(cfg, gl, &mut snap.mrs);
+    snap.here = git::branch();
+    // A snippet that can't be read keeps the groups the last board had.
+    snap.groups = gl.groups().unwrap_or(known.groups);
+    let me = snap.me.clone();
+    let main = snap.default_branch.clone();
+    let pairs: Vec<(String, String)> = snap
+        .mrs
+        .iter()
+        .filter(|m| m.author == me)
+        .map(|m| (m.head.clone(), m.target.clone()))
+        .collect();
+    // Local git and GitLab at once.
+    let (ages, landed) = std::thread::scope(|s| {
+        let ages = s.spawn(|| git::split_ages(&pairs.iter().map(|(h, t)| (h.as_str(), t.as_str())).collect::<Vec<_>>()));
+        let landed = cfg.rules.deploy_job.as_ref().map(|job| match guessed {
+            Some(prod) if guess == main => (gl.merged(&cfg.project, &main), prod),
+            _ => {
+                let prod = s.spawn(|| gl.production(&cfg.project, &main, job));
+                (gl.merged(&cfg.project, &main), prod.join().unwrap())
+            }
+        });
+        (ages.join().unwrap(), landed)
+    });
+    for (m, age) in snap.mrs.iter_mut().filter(|m| m.author == me).zip(ages) {
         m.split_age = age;
     }
     // Yours that merged stay until production has them.
-    if let Some(job) = &cfg.rules.deploy_job {
-        let main = snap.default_branch.clone();
-        let (merged, prod) = std::thread::scope(|s| {
-            let prod = s.spawn(|| gl.production(&cfg.project, &main, job));
-            (gl.merged(&cfg.project, &main), prod.join().unwrap())
-        });
+    if let Some((merged, prod)) = landed {
         let (merged, prod) = (merged?, prod?);
         let commits: Vec<&str> = merged.iter().map(|m| m.merge_commit.as_str()).collect();
-        let reach = git::reach(Path::new("."), &prod, &main, &commits);
+        // Live ones too: one still had its parent's commits after it went
+        // live, and b replayed them onto its squash.
+        let heads_merged: Vec<(u64, &str)> = merged.iter().map(|m| (m.iid, m.head.as_str())).collect();
+        // Yours on main still with one of those's own commits, which ot
+        // rebases past it on its own (App::due).
+        let on_main = |m: &model::Mr| m.author == me && m.reach.is_none() && m.target == main && heads_merged.iter().all(|(i, _)| *i != m.iid);
+        let heads: Vec<&str> = snap.mrs.iter().filter(|m| on_main(m)).map(|m| m.head.as_str()).collect();
+        let (reach, carries) = std::thread::scope(|s| {
+            let carries = s.spawn(|| git::carries(Path::new("."), &main, &heads_merged, &heads));
+            (git::reach(Path::new("."), &prod, &main, &commits), carries.join().unwrap())
+        });
+        let reach = reach?;
+        for (m, c) in snap.mrs.iter_mut().filter(|m| on_main(m)).zip(carries) {
+            m.carries = c;
+        }
         // Read after the board, so one that merged in between is merged.
         snap.mrs.retain(|o| merged.iter().all(|m| m.iid != o.iid));
         for (m, r) in merged.into_iter().zip(reach) {
@@ -1791,23 +2863,10 @@ fn snapshot(cfg: &Config, gl: &gitlab::GitLab) -> Result<Snapshot, String> {
                 snap.mrs.push(model::Mr { reach: Some(r), ..m });
             }
         }
-        // Yours on main still with one of those's own commits, which ot
-        // rebases past it on its own (App::due).
-        let merged: Vec<(u64, String)> = snap.mrs.iter().filter(|m| m.reach.is_some()).map(|m| (m.iid, m.head.clone())).collect();
-        let merged: Vec<(u64, &str)> = merged.iter().map(|(i, h)| (*i, h.as_str())).collect();
-        let on_main: Vec<&mut model::Mr> = snap.mrs.iter_mut().filter(|m| m.author == me && m.reach.is_none() && m.target == main).collect();
-        let heads: Vec<&str> = on_main.iter().map(|m| m.head.as_str()).collect();
-        let carries = git::carries(Path::new("."), &main, &merged, &heads);
-        for (m, c) in on_main.into_iter().zip(carries) {
-            m.carries = c;
-        }
     }
-    // The last board kept is what this one's sizes are read from.
-    let known = cache::load(&cfg.project).map(|s| s.mrs).unwrap_or_default();
-    gl.size(&cfg.project, &mut snap.mrs, &known)?;
-    // A cache that can't be written costs the next launch its head start,
-    // nothing more.
-    let _ = cache::save(&cfg.project, &snap);
+    // The last board kept lends this one what fill() will ask again.
+    model::lend(&mut snap.mrs, &known.mrs, &me);
+    tour::sweep(&cache::tour_dir(&cfg.project), &snap);
     Ok(snap)
 }
 
@@ -1825,6 +2884,7 @@ mod tests {
             slack_token: None,
             linear_key: None,
             linear_since: None,
+            elsewhere: vec![],
         };
         App::new(cfg, fixture::snapshot(), Shared::new("git.example"), writer)
     }
@@ -1841,6 +2901,26 @@ mod tests {
         while app.view.at != Some(Pick::Mr(iid)) {
             app.view.step(&app.board, 1);
         }
+    }
+
+    #[test]
+    fn a_tour_is_of_every_selected_mr_or_the_cursors() {
+        let (mut app, _rx) = app(Arc::new(Recorder::default()));
+        let iids = |app: &App| app.picked_mrs().iter().map(|m| m.iid).collect::<Vec<_>>();
+        onto(&mut app, 105);
+        assert_eq!(iids(&app), [105]);
+        key(&mut app, "v");
+        app.view.top(&app.board);
+        onto(&mut app, 102);
+        key(&mut app, "v");
+        let mut both = iids(&app);
+        both.sort();
+        assert_eq!(both, [102, 105], "the cursor has moved on to a row that isn't selected");
+        for m in &mut app.snap.mrs {
+            m.tour = None;
+        }
+        key(&mut app, "Y");
+        assert!(app.view.selecting() && app.note.as_deref().is_some_and(|n| n.starts_with("no finished tour")), "with nothing to copy they stay selected");
     }
 
     #[test]
@@ -1865,7 +2945,7 @@ mod tests {
         app.on_rebased(105, Ok(ready()));
         assert!(matches!(app.view.mode, Mode::Board), "nothing pops up");
         let row = app.doing.get(&105).unwrap();
-        assert!(row.on_you && row.word == "rebase ready");
+        assert!(row.on_you && row.word == boardui::REBASE_READY);
         onto(&mut app, 105);
         key(&mut app, "enter");
         assert!(matches!(app.view.mode, Mode::Rebase { iid: 105, .. }), "enter on its row asks");
@@ -1873,8 +2953,9 @@ mod tests {
         assert!(matches!(app.view.mode, Mode::Rebase { .. }), "a stray key is not an answer");
         key(&mut app, "esc");
         assert!(matches!(app.view.mode, Mode::Board) && app.prepared.contains_key(&105), "esc keeps it for later");
-        key(&mut app, "b");
-        key(&mut app, "n");
+        for k in ["space", "m", "b", "n"] {
+            key(&mut app, k);
+        }
         assert!(!app.prepared.contains_key(&105) && !app.doing.contains_key(&105), "n lets it go");
     }
 
@@ -1884,8 +2965,84 @@ mod tests {
         (app.snap, app.tickets, app.sessions) = fixture::swarm();
         app.rebuild();
         onto(&mut app, 302);
-        key(&mut app, "t");
+        for k in ["space", "c", "t"] {
+            key(&mut app, k);
+        }
         assert!(matches!(&app.shown, Shown::Session { id, agent: Some(a), .. } if id == "s3" && a == "ap-2"));
+    }
+
+    #[test]
+    fn a_new_claude_is_for_the_row_and_says_its_folder() {
+        let (mut app, _rx) = app(Arc::new(Recorder::default()));
+        onto(&mut app, 105);
+        let (start, place) = app.new_claude().unwrap();
+        assert_eq!(start.prompt.as_deref(), Some("Where does retry-budget stand?"), "you see one short question, by name");
+        assert!(start.system.is_some_and(|p| p.starts_with("You're on MR !105")), "and it is told its MR out of sight");
+        assert_eq!(start.on.as_deref(), app.snap.mr(105).map(|m| m.source.as_str()), "tied to the row");
+        assert!(place.starts_with("in your checkout"), "with no clone for its ticket it runs here: {place}");
+    }
+
+    #[test]
+    fn a_rows_claude_is_the_chain_agent_that_built_it_after_it_moves_on() {
+        let (mut app, _rx) = app(Arc::new(Recorder::default()));
+        (app.snap, app.tickets, app.sessions) = fixture::swarm();
+        let chain = swarm::Chain { agent: "ap-1".into(), tickets: vec![swarm::ChainTicket { id: "AP-1".into() }], ..Default::default() };
+        app.swarms = vec![swarm::Swarm { project: "P-AP-1".into(), chains: vec![chain], ..Default::default() }];
+        let builder = terminal::Agent {
+            name: "ap-1".into(),
+            address: "crew/t9".into(),
+            status: terminal::Status::Working,
+            said: String::new(),
+            at: 0,
+            pid: None,
+            branch: "sam/ap-9-next".into(),
+            on: String::new(),
+            shared: false,
+            trouble: String::new(),
+            titled: false,
+        };
+        app.agents = vec![builder];
+        app.rebuild();
+        onto(&mut app, 301);
+        assert_eq!(app.row_claude().map(|a| a.name.as_str()), Some("ap-1"), "␣cc takes you to it instead of starting another");
+    }
+
+    #[test]
+    fn c_on_a_projects_name_starts_its_lead() {
+        let (mut app, _rx) = app(Arc::new(Recorder::default()));
+        (app.snap, app.tickets, app.sessions) = fixture::swarm();
+        let url = app.tickets.iter().find(|t| t.id == "AP-2").unwrap().project_url.clone();
+        app.swarms = vec![swarm::Swarm { project: "P-AP-1".into(), url: url.clone(), ..Default::default() }];
+        app.rebuild();
+        app.view.at = Some(Pick::Project("Parser migration".into()));
+        let (start, place) = app.new_claude().unwrap();
+        assert_eq!((start.name.as_deref(), start.on.as_deref()), (Some("lead-p-ap-1"), Some(url.as_str())), "named and tied as the project's lead");
+        assert_eq!(start.prompt.as_deref(), Some("Where does Parser migration stand?"));
+        assert!(place.contains("your checkout"), "a swarm with no machine runs here: {place}");
+    }
+
+    #[test]
+    fn flash_narrows_as_you_type_and_a_rows_letter_jumps_there() {
+        let (mut app, _rx) = app(Arc::new(Recorder::default()));
+        for k in ["s", "p", "a", "r", "s", "e", "r", "space"] {
+            key(&mut app, k);
+        }
+        let labels = boardui::flash(&app.view, &app.board, "parser ");
+        assert!(labels.len() == 2 && labels.iter().all(|(_, c)| !"ea".contains(*c)), "a letter that comes next narrows instead: {labels:?}");
+        key(&mut app, "e");
+        assert!(matches!(&app.view.mode, Mode::Flash { text } if text == "parser e"), "e narrows to Parser errors");
+        key(&mut app, "a");
+        assert_eq!(app.view.at, Some(Pick::Mr(102)), "and its letter jumps there");
+        assert!(matches!(app.view.mode, Mode::Board));
+    }
+
+    #[test]
+    fn flash_finds_an_mr_by_its_number() {
+        let (mut app, _rx) = app(Arc::new(Recorder::default()));
+        for k in ["s", "1", "0", "5", "enter"] {
+            key(&mut app, k);
+        }
+        assert_eq!(app.view.at, Some(Pick::Mr(105)));
     }
 
     #[test]
@@ -1893,9 +3050,9 @@ mod tests {
         let rec = Arc::new(Recorder::default());
         let (mut app, rx) = app(rec.clone());
         onto(&mut app, 105);
-        press(&mut app, &rx, &["m", "n"]);
+        press(&mut app, &rx, &["space", "m", "m", "n"]);
         assert!(rec.took().is_empty(), "anything but y leaves it");
-        let done = press(&mut app, &rx, &["m", "y"]);
+        let done = press(&mut app, &rx, &["space", "m", "m", "y"]);
         assert_eq!(
             rec.took(),
             [Write::Merge {
@@ -1946,7 +3103,7 @@ mod tests {
         press(
             &mut app,
             &rx,
-            &["a", "a", "l", "tab", ",", " ", "k", "tab", "enter"],
+            &["space", "m", "a", "a", "l", "tab", ",", " ", "k", "tab", "enter"],
         );
         assert_eq!(
             rec.took(),
@@ -1979,9 +3136,9 @@ mod tests {
         let rec = Arc::new(Recorder::default());
         let (mut app, rx) = app(rec.clone());
         onto(&mut app, 201);
-        press(&mut app, &rx, &["A", "esc"]);
+        press(&mut app, &rx, &["space", "m", "a", "esc"]);
         assert!(rec.took().is_empty());
-        press(&mut app, &rx, &["A", "y"]);
+        press(&mut app, &rx, &["space", "m", "a", "y"]);
         assert_eq!(
             rec.took(),
             [Write::Approve {
@@ -1996,7 +3153,7 @@ mod tests {
         let rec = Arc::new(Recorder::default());
         let (mut app, rx) = app(rec.clone());
         onto(&mut app, 201);
-        press(&mut app, &rx, &["A", "m", "o", "k", "enter"]);
+        press(&mut app, &rx, &["space", "m", "a", "m", "o", "k", "enter"]);
         assert_eq!(
             rec.took(),
             [

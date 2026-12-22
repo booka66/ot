@@ -6,43 +6,43 @@ expression: "frame_of(fixture::swarm(), &HashMap::new(), 110, 44, |b, v|\n{ whil
 
    main
     │
-    ├─ ● parser-cleanup                                                       rebase it                  !101
-    │  └─ ● parser-errors                                                     rebasing…                  !102
-    │     └─ · parser-ab                                                      draft                      !103
-    ├─ ● cache-keys                                                           pipeline broke             !104
-    ├─ ● retry-budget                                                         merge it                   !105
-    ├─ ● a-branch-name-long-enough-that-it-has-to-wrap-under-its-own-column   answer 3 threads           !106
-    ├─ ◐ warm-cache                                                           running                    !107
-    ├─ ○ quiet-but-sent                                                       in review                  !108
-    ├─ ◐ lands-itself                                                         merges itself              !109
+    ├─ ● Split the parser's error paths from its happy path so each reads          !101  rebase it
+    │  │ alone
+    │  └─ ● Parser errors                                                          !102  rebasing…
+    │     └─ · Parser ab                                                           !103  draft
+    ├─ ● Cache keys                                                                !104  pipeline broke
+    ├─ ● Retry budget                                                              !105  merge it
+    ├─ ● A branch name long enough that it has to wrap under its own column        !106  answer 3 threads
+    ├─ ◐ Warm cache                                                                !107  running
+    ├─ ○ Quiet but sent                                                            !108  in review
+    ├─ ◐ Lands itself                                                              !109  merges itself
     │
     │  Parser migration
-    ├─ ○ ap-1-grammar-file                                                    in review            AP-1  !301
-  ▌ │  └─ ○ ap-2-recovery                                                     Claude working…      AP-2  !302
-    │     └─ · Parser lookup tables                                           waits on AP-2        AP-3
-    │        └─ · Alert on parser slowdowns                                   waits on AP-3        AP-6
-    ├─ ○ Line numbers in parse errors                                         agent waiting        AP-4
+    ├─ ○ Load the grammar from one file                                            !301  in review
+  ▌ │  └─ ○ Recover from errors in the parser  Claude                              !302  in review
+    │     └─ · Parser lookup tables                                                AP-3  waits
+    │        └─ · Alert on parser slowdowns                                        AP-6  waits
+    ├─ · Line numbers in parse errors  Claude                                      AP-4  in progress
     │
-    ├─ ● alex/route-table                                                     review it                  !201
-    ├─ ✓ kim/flag-cleanup                                                     you approved               !202
-    │  └─ ● kim/flag-cleanup-two                                              review it                  !203
+    │  review
+    ├─ ● Route table                                                               !201  review it
+    ├─ ✓ Flag cleanup                                                              !202  you approved
+    │  └─ ● Flag cleanup two                                                       !203  review it
     │
-    └─ ◆ sam/scratch                                                          you are here
+    └─ ◆ sam/scratch                                                                     you are here
 
    claude
-    ○ Parser migration agents                                                 waiting on you               2m
+    ○ Parser migration agents  Run the tests                                         2m  idle
 
     ▸ 3 not sent
 
 
-
-
  ────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  Change 302                                                                                             !302
-  ◐ Claude working…  ·  pipeline passed  ·  waiting on kim  ·  on !301  ·  +12 −3 in 2 files
-  ap-2 working, 6m: editing src/recover.rs
+  AP-2 Recover from errors in the parser                                                                 !302
+  ○ in review  ·  pipeline passed  ·  waiting on kim  ·  on !301  ·  +12 −3 in 2 files
+  Claude is working · editing src/recover.rs
 
   ●━━━━━━━━━●━━━━━━━━━●━━━━━━━━━●─────────○─────────○
   ticket    agent     draft     review    merged    live
  ────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  enter open  y link  w web  T tour  t agent  l ticket  m merge  b rebase  N pipeline  L land          ? keys
+  enter open  z fold  r un/read  ␣ menu                                                                ? keys

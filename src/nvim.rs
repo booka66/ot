@@ -22,7 +22,7 @@ use crate::write::{self, At, Position, Spot, Write, Writer};
 use crate::{cache, git, tour, worktree};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Write as _};
 use std::ops::Range;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -244,6 +244,7 @@ impl Server {
                     foot_size(cols, depth);
                     return Ok(json!({}));
                 }
+                Request::Show { ref address } => return crate::terminal::show(address).map(|()| json!({})),
                 Request::Amend => Some(worktree::Commit::Amend),
                 Request::Commit { ref message } => Some(worktree::Commit::New(message.clone())),
                 _ => None,
@@ -316,6 +317,11 @@ enum Request {
         cols: usize,
         depth: usize,
     },
+    /// The Claude at `address` in Rex shown in its tab (terminal::show),
+    /// the review left as it is.
+    Show {
+        address: String,
+    },
     /// Your edits in the review checkout, folded into your MR's last
     /// commit and pushed.
     Amend,
@@ -378,7 +384,7 @@ fn writes_for(request: Request, session: &Session, review: &Review) -> Result<Ve
     let iid = mr.iid;
     Ok(match request {
         // serve answers these before the GitLab path; they never get here.
-        Request::Hills { .. } | Request::Amend | Request::Commit { .. } | Request::Upload { .. } => {
+        Request::Hills { .. } | Request::Show { .. } | Request::Amend | Request::Commit { .. } | Request::Upload { .. } => {
             unreachable!("not a write to GitLab")
         }
         Request::Comment { body, .. } if body.trim().is_empty() => vec![],
@@ -479,19 +485,18 @@ fn position(
 
 /// Starts reading the MR's change and what has been said on it, and moving
 /// the review worktree to its head, and says where each will land.
-/// `opened` numbers the opens, newest highest. With `tour`, Claude is asked
-/// for its tour too, which lands when it has read the change.
+/// `opened` numbers the opens, newest highest. A tour Claude has told of
+/// this change, or is telling (tell), lands too.
 pub fn start(
     server: &Server,
     project: &str,
     mr: &Mr,
-    me: &str,
+    stack: tour::Stack,
+    mine: bool,
     gitlab: Shared,
     opened: u64,
-    tour: bool,
 ) -> Open {
     LATEST.store(opened, Ordering::SeqCst);
-    let mine = mr.author == me;
     server.begin(opened, project, mr, mine);
     let file = |what: &str| scratch().join(format!("{}-{opened}.{what}.json", mr.iid));
     let open = Open {
@@ -524,9 +529,10 @@ pub fn start(
             }
             Err(e) => write_json(&review_at, &json!({ "error": e })),
         }
-        if let (true, Ok(r)) = (tour, &review) {
+        let run = tour::run(&cache::tour_dir(&project), &mr);
+        if let (true, Ok(r)) = (tour::told(&run), &review) {
             let (r, mr, project) = (r.clone(), mr.clone(), project.clone());
-            std::thread::spawn(move || write_json(&tour_at, &toured(&gitlab, &project, &mr, &r, &tour_at)));
+            std::thread::spawn(move || write_json(&tour_at, &toured(&gitlab, &project, &mr, mine, &stack, &r, &run, &tour_at)));
         }
         match (review, talk.join().unwrap_or_else(|_| Err("talk".into()))) {
             (Ok(r), Ok(t)) => write_json(&talk_at, &placed(&r, &t)),
@@ -537,56 +543,101 @@ pub fn start(
     open
 }
 
-/// Claude's tour of the change for the plugin, or why there is none. While
-/// Claude works, `at` holds how far it has got, to show the wait.
-fn toured(gitlab: &Shared, project: &str, mr: &Mr, r: &Review, at: &Path) -> Value {
+/// Has Claude tell the MR's tour, without opening its review: one opened
+/// later shows the tour, or how far Claude has got. Returns once it is told.
+pub fn tell(project: &str, mr: &Mr, stack: &tour::Stack, gitlab: &Shared) -> Result<(), String> {
+    if !git::have(&[&mr.base, &mr.head]) {
+        git::fetch_mr(mr.iid)?;
+    }
+    let r = review::review(&git::sides(&mr.base, &mr.head)?);
+    let description = gitlab.get()?.description(project, mr.iid)?;
+    tour::read(mr, &description, stack, &r, &tour::run(&cache::tour_dir(project), mr), &cache::raised_path(project, mr.iid), &mut |_| {}).map(|_| ())
+}
+
+/// What Claude's finished tour of the MR raises, as text to paste
+/// (tour::to_raise), and how many findings it is; None while it has none
+/// to read.
+pub fn raised(project: &str, mr: &Mr) -> Result<Option<(String, usize)>, String> {
+    let run = tour::run(&cache::tour_dir(project), mr);
+    let r = review::review(&git::sides(&mr.base, &mr.head)?);
+    Ok(tour::findings(&r, &run).map(|found| (tour::to_raise(mr, &r, &found), found.len())))
+}
+
+/// Claude's tour of the change for the plugin, kept in `run`, or why there
+/// is none; whole, with the mark its page keeps once it has shown it
+/// (tour::mark) and what it raises as text to paste (tour::paste). While Claude works, `at` holds how far it has got, to
+/// show the wait.
+fn toured(gitlab: &Shared, project: &str, mr: &Mr, mine: bool, stack: &tour::Stack, r: &Review, run: &Path, at: &Path) -> Value {
     let reading = |tour: &tour::Tour| {
-        let mut v = tour_json(r, tour);
+        let mut v = tour_json(r, tour, &mr.author);
         v["reading"] = json!(true);
         write_json(at, &v);
     };
     reading(&tour::Tour::default());
-    let run = cache::tour_dir(project).join(format!("{}-{}", mr.base, mr.head));
     let tour = gitlab
         .get()
         .and_then(|g| g.description(project, mr.iid))
-        .and_then(|description| tour::read(mr, &description, r, &run, &mut |tour| reading(tour)));
+        .and_then(|description| tour::read(mr, &description, stack, r, run, &cache::raised_path(project, mr.iid), &mut |tour| reading(tour)));
     match tour {
-        Ok(tour) => tour_json(r, &tour),
+        Ok(tour) => {
+            let mut v = tour_json(r, &tour, &mr.author);
+            v["mark"] = json!(tour::mark(mr));
+            v["paste"] = json!(tour::paste(vec![(mine, tour::to_raise(mr, r, tour.findings.as_deref().unwrap_or_default()))]));
+            v
+        }
         Err(e) => json!({ "error": e }),
     }
 }
 
 /// A tour as the plugin draws it: each step and flag with its file, its
 /// line and the code it is read over, a removed line with no number.
-fn tour_json(r: &Review, tour: &tour::Tour) -> Value {
+fn tour_json(r: &Review, tour: &tour::Tour, author: &str) -> Value {
     let shown = |s: &tour::Step| {
         let f = &r.files[s.file];
         let code: Vec<Value> = f.lines[tour::excerpt(f, s)]
             .iter()
             .filter(|l| !(l.mark == Mark::Del && l.moved))
             .map(|l| match (l.mark, l.moved) {
-                (Mark::Del, _) => json!({ "mark": "-", "text": l.text, "words": words(l) }),
+                (Mark::Del, _) => json!({ "mark": "-", "old": l.old, "text": l.text, "words": words(l) }),
                 (Mark::Add, false) => json!({ "mark": "+", "n": l.new, "text": l.text, "words": words(l) }),
                 _ => json!({ "mark": " ", "n": l.new, "text": l.text }),
             })
             .collect();
-        json!({ "file": s.file + 1, "path": f.path, "line": s.line, "title": s.title, "says": s.says, "ask": s.ask, "code": code, "beyond": tour::beyond(f, s) })
+        json!({ "file": s.file + 1, "path": f.path, "line": s.line, "title": s.title, "says": s.says, "code": code, "beyond": tour::beyond(f, s) })
     };
-    let flags: Vec<Value> = tour
-        .flags
+    let findings: Vec<Value> = tour
+        .findings
         .iter()
+        .flatten()
         .map(|f| {
             let mut v = shown(&f.at);
+            v["kind"] = json!(f.kind);
+            v["heading"] = json!(f.heading(author));
             v["instead"] = json!(f.instead);
+            v["proof"] = json!(f.proof);
+            v["comment"] = json!(f.comment);
             v
         })
+        .collect();
+    // The text before the change of each file the tour is in that lost
+    // lines, by path: the plugin colors a removed line as that text has it,
+    // the rest as the file's new text in the review has it.
+    let was: BTreeMap<&str, Vec<&str>> = tour
+        .steps
+        .iter()
+        .chain(tour.findings.iter().flatten().map(|f| &f.at))
+        .map(|s| &r.files[s.file])
+        .filter(|f| f.lines.iter().any(|l| l.mark == Mark::Del))
+        .map(|f| (f.path.as_str(), f.lines.iter().filter(|l| l.mark != Mark::Add).map(|l| l.text.as_str()).collect()))
         .collect();
     json!({
         "summary": tour.summary,
         "cases": tour.cases.iter().map(|c| json!({ "when": c.when, "before": c.before, "now": c.now })).collect::<Vec<_>>(),
         "steps": tour.steps.iter().map(shown).collect::<Vec<_>>(),
-        "flags": flags,
+        "findings": findings,
+        "writing": tour.writing,
+        "checking": tour.findings.is_none(),
+        "was": was,
     })
 }
 
@@ -633,11 +684,29 @@ fn write_json(path: &Path, v: &Value) {
     let _ = cache::write(path, v.to_string().as_bytes());
 }
 
-/// nvim with your config and this ot's own plugin, opening the review.
-pub fn command(open: &Open) -> Command {
+/// nvim with your config and this ot's own plugin, opening the review;
+/// ctrl+\ there shows `claude`, an address in Rex, in its Rex tab. A spare
+/// nvim (`warm`) has your config loaded already, so the review shows at
+/// once; without one, a new nvim loads it in front of you.
+pub fn command(open: &Open, claude: Option<&str>) -> Command {
     let file = scratch().join("ot.lua");
     let _ = cache::write(&file, PLUGIN.as_bytes());
-    let mut c = Command::new("nvim");
+    let path = |p: &Path| Some(p.display().to_string());
+    let env = [
+        ("OT_PLUGIN", path(&file)),
+        ("OT_REVIEW", path(&open.review)),
+        ("OT_TALK", path(&open.talk)),
+        ("OT_TREE", path(&open.tree)),
+        ("OT_TOUR", path(&open.tour)),
+        ("OT_MUSIC", path(&music_path())),
+        ("OT_HILLS", path(&hills_path())),
+        ("OT_SOCK", path(&sock())),
+        ("OT_CLAUDE", claude.map(String::from)),
+    ];
+    if let Some(c) = attach_spare(&env) {
+        return c;
+    }
+    let mut c = review_nvim();
     c.args(LOAD);
     c.env("OT_PLUGIN", &file)
         .env("OT_REVIEW", &open.review)
@@ -647,7 +716,112 @@ pub fn command(open: &Open) -> Command {
         .env("OT_MUSIC", music_path())
         .env("OT_HILLS", hills_path())
         .env("OT_SOCK", sock());
+    if let Some(a) = claude {
+        c.env("OT_CLAUDE", a);
+    }
     c
+}
+
+/// nvim for a review. Rex answers snacks' question of what terminal it is
+/// with "rex", which snacks doesn't know, so it would draw no pictures;
+/// Rex draws them as Ghostty does (kitty graphics, on libghostty).
+fn review_nvim() -> Command {
+    let mut c = Command::new("nvim");
+    if std::env::var("TERM_PROGRAM").is_ok_and(|t| t == "rex") {
+        c.env("SNACKS_GHOSTTY", "1");
+    }
+    c
+}
+
+/// A headless nvim with your config loaded, waiting for the next review.
+/// Each review takes one and quits it, as it always quit its own nvim, so
+/// no review sees what another left; `warm` readies the next.
+struct Spare {
+    sock: PathBuf,
+    nvim: std::process::Child,
+}
+
+static SPARE: std::sync::Mutex<Option<Spare>> = std::sync::Mutex::new(None);
+
+/// Starts a spare nvim for the next review, unless one waits. It quits on
+/// its own once ot has gone.
+pub fn warm() {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.as_mut().is_some_and(|s| matches!(s.nvim.try_wait(), Ok(None))) {
+        return;
+    }
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let sock = scratch().join(format!("spare-{}.sock", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = std::fs::create_dir_all(scratch());
+    let _ = std::fs::remove_file(&sock);
+    let watch = format!(
+        "lua vim.uv.new_timer():start(2000, 2000, vim.schedule_wrap(function() if vim.uv.kill({}, 0) ~= 0 then vim.cmd('qa!') end end))",
+        std::process::id()
+    );
+    let nvim = review_nvim()
+        .arg("--headless")
+        .arg("--listen")
+        .arg(&sock)
+        .args(["-c", &watch])
+        // A name to open, as LOAD's: your dashboard shows only when nvim starts with none.
+        .arg("ot://review")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    *spare = nvim.ok().map(|nvim| Spare { sock, nvim });
+}
+
+/// The command that shows the review in the spare nvim, once it has been
+/// told the review's paths (`env`, None for one unset): the review opens
+/// when the screen attaches, as it does when a new nvim starts. None when
+/// there is no spare, or it doesn't answer.
+fn attach_spare(env: &[(&str, Option<String>)]) -> Option<Command> {
+    let Spare { sock, mut nvim } = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    if !matches!(nvim.try_wait(), Ok(None)) {
+        return None;
+    }
+    let mut lua = String::new();
+    for (k, v) in env {
+        let v = v.as_ref().map_or("nil".to_string(), |v| serde_json::to_string(v).unwrap_or_default());
+        lua.push_str(&format!("vim.env.{k} = {v}\n"));
+    }
+    lua.push_str("vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()\n");
+    lua.push_str("  vim.cmd.edit('ot://review')\n");
+    lua.push_str("  package.loaded.ot = dofile(vim.env.OT_PLUGIN); require('ot').open()\n");
+    lua.push_str("end })\n");
+    let file = sock.with_extension("lua");
+    let told = cache::write(&file, lua.as_bytes()).is_ok()
+        && Command::new("nvim")
+            .arg("--server")
+            .arg(&sock)
+            .args(["--remote-expr", &format!("execute('luafile {}')", file.display())])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if !told {
+        let _ = nvim.kill();
+        let _ = nvim.wait();
+        return None;
+    }
+    // The review quits it; this only reaps it.
+    std::thread::spawn(move || nvim.wait());
+    let mut c = Command::new("nvim");
+    c.args(["--remote-ui", "--server"]).arg(&sock);
+    Some(c)
+}
+
+/// The review checkout, moved to the MR's head, fetching the head first
+/// when it isn't here. Waits for a push or move already at the checkout;
+/// fails when your edits hold it on another head.
+pub fn at_head(project: &str, mr: &Mr) -> Result<PathBuf, String> {
+    if !git::have(&[&mr.head]) {
+        git::fetch_mr(mr.iid)?;
+    }
+    let tree = cache::review_tree(project);
+    let _one = worktree::CHECKOUT.lock().unwrap_or_else(|e| e.into_inner());
+    worktree::review(Path::new("."), &tree, &mr.head)?;
+    Ok(tree)
 }
 
 /// The plugin by its path, not the runtimepath, which lazy.nvim resets
@@ -752,6 +926,8 @@ fn symbol_json(r: &Review, i: usize) -> Value {
         "moved": s.moved.map(|f| r.files[f].path.as_str()),
         // What a symbol opens to: what it uses, then its members.
         "kids": s.uses.iter().chain(&s.members).map(|k| k + 1).collect::<Vec<_>>(),
+        "new_uses": s.new_uses.iter().map(|k| k + 1).collect::<Vec<_>>(),
+        "signature": s.signature,
         "mentions": mentions(r, s),
         "hunks": jumps(r, ListRow::Symbol(i)),
         "mark": r.viewed_mark(ListRow::Symbol(i)),
@@ -1384,7 +1560,9 @@ mod tests {
             [
                 json!({ "op": "comment", "file": 2, "line": 8, "body": "why reduce?" }),
                 json!({ "op": "comment", "file": 2, "line": 8, "from": 7, "body": "these two" }),
-                json!({ "op": "finish", "body": "lgtm", "approve": true })
+                json!({ "op": "finish", "body": "lgtm", "approve": true }),
+                json!({ "op": "comment", "file": 2, "line": 8, "body": "from the tour" }),
+                json!({ "op": "comment", "file": 2, "old": 13, "body": "on what went" })
             ]
         );
     }

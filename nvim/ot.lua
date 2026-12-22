@@ -43,8 +43,10 @@ local S = {
   tour = nil, -- Claude's tour (src/nvim.rs tour_json) when the review was opened for one, as far as it is written while `reading`, or its error
   tourbuf = nil, -- the page it is read on
   wait = nil, -- what runs on it while Claude reads: { timer, kind, machine, cols, rows, line }
-  tour_stops = {}, -- its steps, then its design flags, as the page has them
+  tour_stops = {}, -- its steps, then what it would raise, as the page has them
   tour_first = {}, -- each one's first line on that page
+  tour_at = {}, -- a line of that page -> the place in a file it is about, as spot() names it
+  syntax = {}, -- a side of a file the page shows ("+path", "-path") -> its colors by line, read once
   step = nil, -- the step you went into the code from
   root = nil, -- ot's review checkout, once it is at the MR's head
   tree_note = nil, -- what the checkout is doing, or why it isn't there
@@ -72,6 +74,7 @@ local function colors()
   set("OtHidden", { blend = 100, nocombine = true })
   set("OtPink", { fg = "#d3869b" })
   set("OtAmber", { fg = "#fabd2f" })
+  set("OtAmberBold", { fg = "#fabd2f", bold = true })
   set("OtAdd", { bg = "#26332a" })
   -- The words a changed line changed: the band's color, brighter.
   set("OtAddWord", { bg = "#4a7a38" })
@@ -265,7 +268,8 @@ local function rows()
   end
   if S.tab == "symbols" then
     add({ kind = "overview", id = "overview" })
-    local function walk(path, parent, prefix, last)
+    -- fresh: the row above it newly uses it, which its rail says with ⇢.
+    local function walk(path, parent, prefix, last, fresh)
       local i = path[#path]
       local key = table.concat(path, "/")
       local all = visible(S.d.symbols[i].kids)
@@ -276,14 +280,18 @@ local function rows()
       local under = root and "" or prefix .. (last and "   " or "│  ")
       add({
         kind = "symbol", id = "s:" .. key, key = key, parent = parent, i = i,
-        rails = root and "" or prefix .. (last and "└─ " or "├─ "),
+        rails = root and "" or prefix .. (last and "└" or "├") .. (fresh and "⇢ " or "─ "),
+        fresh = fresh,
+        -- What a name that wraps has beside its lines after the first: the
+        -- rails going on down, its own to what it opens to under its fold.
+        cont = under .. (#kids > 0 and "│ " or "  ") .. "  ",
         -- What it opens to, as many as the list would show.
         under = #all,
       })
       for j, k in ipairs(kids) do
         local p = vim.list_extend({}, path)
         p[#p + 1] = k
-        walk(p, key, under, j == #kids)
+        walk(p, key, under, j == #kids, vim.tbl_contains(S.d.symbols[i].new_uses, k))
       end
     end
     local roots = visible(S.d.roots)
@@ -376,14 +384,49 @@ local function shorten(path, n)
   return short
 end
 
--- A symbol's or a file's row as drawn in room columns: its rails, whether
--- it opens, what the change did to it (+ added, − removed, · changed), its
--- name coloured by what it is, and how much is under it when closed. The
--- columns at its right (open threads, lines added, lines removed, viewed)
--- come back as plain strings, since render lines them up across the rows.
+-- The viewed marks a row's fold holds: its own, then for a symbol everything
+-- it opens to however deep, each once, test files left out while hidden.
+local function fold_marks(r)
+  local marks, seen = { thing(r).mark }, {}
+  local function under(i)
+    seen[i] = true
+    for _, k in ipairs(S.d.symbols[i].kids) do
+      if not seen[k] and shown(S.d.symbols[k].file) then
+        marks[#marks + 1] = S.d.symbols[k].mark
+        under(k)
+      end
+    end
+  end
+  if r.kind == "symbol" then
+    under(r.i)
+  end
+  return marks
+end
+
+-- A symbol's or a file's row as drawn in room columns: its rails (⇢ where
+-- the row above newly uses it), whether it opens, what the change did to it
+-- (+ added, − removed, ~ its signature changed, · only its body), then
+-- apart, since it is what wraps, its name coloured by what it is and how
+-- much is under it when closed. The columns at its right (open threads,
+-- lines added, lines removed, viewed) come back as plain strings, since
+-- render lines them up across the rows.
 local function cells(r, room)
   local t = thing(r)
   local viewed = S.viewed[t.mark]
+  -- A closed row counts its whole fold: viewed once all of it is, else how
+  -- much is, as 3/5. of is kept for an open row too, so its column's width
+  -- holds as rows open and close.
+  local seen, of = 0, 1
+  if r.kind == "symbol" and r.under > 0 then
+    local marks = fold_marks(r)
+    of = #marks
+    if not S.open[r.key] then
+      for _, m in ipairs(marks) do
+        seen = seen + (S.viewed[m] and 1 or 0)
+      end
+      viewed = seen == of
+    end
+  end
   local fold, did, name, threads = { "  " }, { "· ", "OtFaint" }, {}, 0
   if r.kind == "symbol" then
     if r.under > 0 then
@@ -395,6 +438,8 @@ local function cells(r, room)
       did = { "+ ", "OtGreen" }
     elseif not t.lines then
       did = { "− ", "OtDim" }
+    elseif t.signature then
+      did = { "~ ", "OtAmberBold" }
     end
     local hl = (viewed or not t.lines) and "OtDim" or KIND_HL[t.kind] or "OtTeal"
     name = { { t.name, hl } }
@@ -416,8 +461,12 @@ local function cells(r, room)
     name = { { dir, "OtDim" }, { base, viewed and "OtDim" or "OtText" } }
   end
   local left = { { r.rails, "OtFaint" }, fold, did }
-  vim.list_extend(left, name)
-  return left, { threads = threads > 0 and tostring(threads) or "", adds = t.adds, dels = t.dels, viewed = viewed }
+  if r.fresh then
+    left[1] = { r.rails:sub(1, -#"⇢ " - 1), "OtFaint" }
+    table.insert(left, 2, { "⇢ ", "OtAmber" })
+  end
+  return left, name, { threads = threads > 0 and tostring(threads) or "", adds = t.adds, dels = t.dels, viewed = viewed,
+    part = (not viewed and seen > 0) and (seen .. "/" .. of) or "", of = of }
 end
 
 -- The right-hand columns of a row, each as wide as the list's widest
@@ -432,9 +481,9 @@ local function right_cells(c, wide)
     out[#out + 1] = { "  " }
     out[#out + 1] = { pad(c.dels, wide.dels), "OtRed" }
   end
-  -- The viewed column is there before anything is viewed, so the first ✓
-  -- shifts nothing.
-  out[#out + 1] = { c.viewed and " ✓" or "  ", "OtGreen" }
+  -- The viewed column is there before anything is viewed, as wide as the
+  -- widest fold's count, so the first ✓ or 1/5 shifts nothing.
+  out[#out + 1] = { " " .. pad(c.viewed and "✓" or c.part, wide.viewed), c.viewed and "OtGreen" or "OtDim" }
   return out
 end
 
@@ -445,34 +494,40 @@ local function render()
     set_lines(S.listbuf, { S.note or "" }, { { { 0, #(S.note or ""), "OtDim" } } })
     return
   end
-  -- Every name whole on one line: the list widens to its widest row, each
-  -- row at its narrowest (a file down to its name), and never narrows
-  -- while the review is open.
+  -- Every name whole: the list widens to its widest row, each row at its
+  -- narrowest (a file down to its name), up to 45% of the screen, and never
+  -- narrows while the review is open. A name wider than that goes on under
+  -- itself.
   local list, right, widest = rows(), {}, 0
   -- The threads land after the list: their column is kept open for them
   -- from the start, so the divider stays put when they come.
-  local said, wide = {}, { threads = 1, adds = 0, dels = 0 }
+  local said, wide = {}, { threads = 1, adds = 0, dels = 0, viewed = 1 }
   for i, r in ipairs(list) do
     if resting(r) and r.kind ~= "overview" and r.kind ~= "tour" then
       said[i] = { cells(r, 0) }
-      local c = said[i][2]
+      local c = said[i][3]
       wide.threads, wide.adds, wide.dels = math.max(wide.threads, W(c.threads)), math.max(wide.adds, W(c.adds)), math.max(wide.dels, W(c.dels))
+      if c.of > 1 then
+        wide.viewed = math.max(wide.viewed, W(c.of .. "/" .. c.of))
+      end
     end
   end
   for i, s in pairs(said) do
-    right[i] = right_cells(s[2], wide)
-    widest = math.max(widest, width(s[1]) + 1 + width(right[i]))
+    right[i] = right_cells(s[3], wide)
+    widest = math.max(widest, width(s[1]) + width(s[2]) + 1 + width(right[i]))
   end
   -- The text area, whatever gutter your config gives the window, and a
   -- column spare at its right.
   local info = vim.fn.getwininfo(S.list)[1]
+  widest = math.min(widest, math.floor(vim.o.columns * 0.45) - info.textoff - 1)
   if info.width - info.textoff - 1 < widest then
     api.nvim_win_set_width(S.list, widest + info.textoff + 1)
     info = vim.fn.getwininfo(S.list)[1]
   end
   local w = info.width - info.textoff - 1
   local lines, hls, map, line = {}, {}, {}, {}
-  local function put(segs, r)
+  -- more: a line a row goes on to, after its first.
+  local function put(segs, r, more)
     local s, h = "", {}
     for _, g in ipairs(segs) do
       if g[2] then
@@ -483,7 +538,7 @@ local function render()
     lines[#lines + 1] = s
     hls[#lines] = h
     map[#lines] = r
-    if r and r.id then
+    if r and r.id and not more then
       line[r.id] = #lines
     end
   end
@@ -533,9 +588,9 @@ local function render()
   for i, r in ipairs(list) do
     if r.kind == "tour" then
       local t = S.tour
-      local flags = #(t.flags or {})
-      local tail = t.error and "none" or t.reading and "Claude is writing…" or ("%d steps"):format(#t.steps) .. (flags > 0 and (", %d ⚑"):format(flags) or "")
-      put({ { "The tour", "OtTeal" }, { (" "):rep(math.max(1, w - 8 - W(tail))) }, { tail, (t.error and "OtAmber") or (flags > 0 and not t.reading and "OtRed") or "OtDim" } }, r)
+      local raise = #(t.findings or {})
+      local tail = t.error and "none" or t.reading and (t.writing or #(t.steps or {}) == 0) and "Claude is writing…" or t.reading and ("%d steps, Claude is checking…"):format(#t.steps) or ("%d steps"):format(#t.steps) .. (raise > 0 and (", %d to raise"):format(raise) or "")
+      put({ { "The tour", "OtTeal" }, { (" "):rep(math.max(1, w - 8 - W(tail))) }, { tail, (t.error and "OtAmber") or (raise > 0 and not t.reading and "OtRed") or "OtDim" } }, r)
     elseif r.kind == "overview" then
       local n = 0
       for _, t in ipairs(S.threads) do
@@ -551,9 +606,27 @@ local function render()
       local said = ("%s %d %s"):format(S.aside and "▾" or "▸", r.n, r.what:upper())
       put({ { said, "OtDim" }, { ("   t %s them"):format(S.aside and "hides" or "shows"), "OtFaint" } }, r)
     else
-      local left = cells(r, w - 1 - width(right[i]))
-      local gap = { (" "):rep(math.max(1, w - width(left) - width(right[i]))) }
-      put(vim.list_extend(vim.list_extend(left, { gap }), right[i]), r)
+      local left, name = cells(r, w - 1 - width(right[i]))
+      -- The name in lines as wide as its first has room for, each after the
+      -- first under where it starts: the name broken as words, what follows
+      -- it (where it moved from, how much is under it) after it where it fits.
+      local lw = width(left)
+      local room, parts = w - 1 - width(right[i]) - lw, {}
+      for k, seg in ipairs(name) do
+        if k > 1 and width(parts[#parts]) + W(seg[1]) <= room then
+          table.insert(parts[#parts], seg)
+        else
+          for _, l in ipairs(wrap(seg[1], room)) do
+            parts[#parts + 1] = { { l, seg[2] } }
+          end
+        end
+      end
+      local first = vim.list_extend(left, parts[1])
+      local gap = { (" "):rep(math.max(1, w - width(first) - width(right[i]))) }
+      put(vim.list_extend(vim.list_extend(first, { gap }), right[i]), r)
+      for k = 2, #parts do
+        put(vim.list_extend({ { r.cont or (" "):rep(lw), "OtFaint" } }, parts[k]), r, true)
+      end
     end
   end
   -- The list keeps its scroll through a redraw; the cursor's row is kept
@@ -846,7 +919,7 @@ local function map_keys(buf, place, acts)
   local mode = place == "Selection" and "x" or "n"
   for _, k in ipairs(S.d.keys) do
     if vim.tbl_contains(k.on, place) and acts[k.act] then
-      local lhs = names[k.key] or k.key:gsub("^ctrl%-(%a)$", "<C-%1>")
+      local lhs = names[k.key] or k.key:gsub("^ctrl%-(.)$", "<C-%1>")
       vim.keymap.set(mode, lhs, function()
         pressed(place, k)
         acts[k.act]()
@@ -972,10 +1045,48 @@ local function bar_again()
   end
 end
 
+-- Writes `marks` as S.viewed has them into ot's file of v's marks, which
+-- other reviews and the board read too.
+local function keep(marks)
+  local path = S.d.viewed_path
+  local all = {}
+  local f = io.open(path, "r")
+  if f then
+    for l in f:lines() do
+      all[l] = l ~= "" or nil
+    end
+    f:close()
+  end
+  for _, m in ipairs(marks) do
+    all[m] = S.viewed[m]
+  end
+  local kept = vim.tbl_keys(all)
+  table.sort(kept)
+  vim.fn.mkdir(vim.fs.dirname(path), "p")
+  local tmp = path .. ".nvim"
+  local w = io.open(tmp, "w")
+  if w then
+    w:write(#kept > 0 and (table.concat(kept, "\n") .. "\n") or "")
+    w:close()
+    uv.fs_rename(tmp, path)
+  end
+end
+
+-- The tour is read once its page has shown it whole: its mark goes with
+-- v's, and the board stops calling it new.
+local function read_tour()
+  local m = S.tour and S.tour.mark
+  if m and not S.viewed[m] and api.nvim_win_get_buf(S.code) == S.tourbuf then
+    S.viewed[m] = true
+    keep({ m })
+  end
+end
+
 local function show(r)
   if r.kind == "tour" then
     S.shown, S.at, S.hunk = r, r.id, nil
     api.nvim_win_set_buf(S.code, tour_page())
+    read_tour()
     vim.wo[S.code].number, vim.wo[S.code].wrap, vim.wo[S.code].linebreak = false, true, true
     -- Only code is long enough to wrap here: it goes on under itself,
     -- clear of the numbers drawn beside it.
@@ -1136,7 +1247,11 @@ end
 -- The cursor's row in a band, which stays while you are in the code.
 local function band(r)
   api.nvim_buf_clear_namespace(S.listbuf, band_ns, 0, -1)
-  api.nvim_buf_set_extmark(S.listbuf, band_ns, S.line[r.id] - 1, 0, { line_hl_group = "OtBand" })
+  local l = S.line[r.id]
+  repeat
+    api.nvim_buf_set_extmark(S.listbuf, band_ns, l - 1, 0, { line_hl_group = "OtBand" })
+    l = l + 1
+  until S.rows[l] ~= r
 end
 
 -- The code follows the list's cursor.
@@ -1212,18 +1327,38 @@ function M.adopt_shown()
   draw()
 end
 
--- j and k: row to row, over the headings between.
+-- j and k: row to row, over the headings between and the lines a long
+-- name goes on to, onto a row's first line.
+-- The next key waiting is another of the list's up or down keys.
+local function moving_next()
+  local c = vim.fn.getchar(1)
+  if type(c) ~= "number" or c == 0 then
+    return false
+  end
+  for _, k in ipairs(S.d.keys) do
+    if (k.act == "Down" or k.act == "Up") and vim.tbl_contains(k.on, "List") and k.key == vim.fn.nr2char(c) then
+      return true
+    end
+  end
+  return false
+end
+
 local function step(by)
   for _ = 1, vim.v.count1 do
-    local i, n = api.nvim_win_get_cursor(S.list)[1] + by, api.nvim_buf_line_count(S.listbuf)
-    while i >= 1 and i <= n and not resting(S.rows[i]) do
+    local at = api.nvim_win_get_cursor(S.list)[1]
+    local i, n = at + by, api.nvim_buf_line_count(S.listbuf)
+    while i >= 1 and i <= n and (not resting(S.rows[i]) or S.rows[i] == S.rows[at]) do
       i = i + by
     end
     if resting(S.rows[i]) then
-      api.nvim_win_set_cursor(S.list, { i, 0 })
+      api.nvim_win_set_cursor(S.list, { S.line[S.rows[i].id], 0 })
     end
   end
-  M.follow()
+  -- A held j queues moves faster than a file draws: only the last shows its
+  -- row. Any other key waiting may act on the shown row, so it shows first.
+  if not moving_next() then
+    M.follow()
+  end
 end
 
 -- ] and [: the shown row's next or previous hunk, staying put at its
@@ -1390,36 +1525,6 @@ local automata = {
     m.step()
     return m
   end,
-  -- The five-state busy beaver, the Turing machine that runs longest of
-  -- its size before it halts (47,176,870 steps): its tape, a row a step.
-  function(W, H)
-    local machine = { A = { "1RB", "1LC" }, B = { "1RC", "1RB" }, C = { "1RD", "0LE" }, D = { "1LA", "1LD" }, E = { "1RH", "0LA" } }
-    local tape, at, state, steps, rows = {}, 0, "A", 0, {}
-    local m = {}
-    function m.on(x, y)
-      local row = rows[y + 1]
-      return row and (row[x - math.floor(W / 2)] == 1 or row.at == x - math.floor(W / 2))
-    end
-    function m.step()
-      for _ = 1, 3 do
-        local row = { at = at }
-        for x = -math.floor(W / 2), math.ceil(W / 2) do
-          row[x] = tape[x]
-        end
-        rows[#rows + 1] = row
-        if #rows > H then
-          table.remove(rows, 1)
-        end
-        local to = machine[state][(tape[at] or 0) + 1]
-        tape[at] = tonumber(to:sub(1, 1))
-        at = at + (to:sub(2, 2) == "R" and 1 or -1)
-        state, steps = to:sub(3, 3), steps + 1
-      end
-      m.name = ("the five-state busy beaver, step %d of 47,176,870"):format(steps)
-    end
-    m.step()
-    return m
-  end,
 }
 
 -- A machine's grid as rows of braille, eight of its dots to a character.
@@ -1486,12 +1591,52 @@ local function waiting(buf, line)
   S.wait.line = line
 end
 
+-- A file's text on one side of the change as treesitter colors it, read
+-- whole, so a line shown alone keeps the colors it has in its file: a
+-- string or comment begun above it stays one. By line, its spans
+-- { from, to, group, priority }; none in a language nvim can't read.
+local function syntax(text, path)
+  local spans, src = {}, table.concat(text, "\n")
+  local ft = vim.filetype.match({ filename = path })
+  local ok, parser = pcall(vim.treesitter.get_string_parser, src, ft and vim.treesitter.language.get_lang(ft))
+  if not ok then
+    return spans
+  end
+  parser:parse(true)
+  -- A language inside another (a doc comment) comes after it, and so is
+  -- drawn over it, as nvim's highlighter has it.
+  parser:for_each_tree(function(tree, lang)
+    local query = vim.treesitter.query.get(lang:lang(), "highlights")
+    if not query then
+      return
+    end
+    for id, node, meta in query:iter_captures(tree:root(), src) do
+      local name = query.captures[id]
+      if name:sub(1, 1) ~= "_" then
+        local group = "@" .. name .. "." .. lang:lang()
+        local priority = tonumber(meta.priority or meta[id] and meta[id].priority) or vim.hl.priorities.treesitter
+        local r1, c1, r2, c2 = node:range()
+        for r = r1, r2 do
+          spans[r + 1] = spans[r + 1] or {}
+          table.insert(spans[r + 1], { r == r1 and c1 or 0, r == r2 and c2 or #text[r + 1], group, priority })
+        end
+      end
+    end
+  end)
+  return spans
+end
+
+-- The color of a finding of Claude's tour, by its kind.
+local RAISED = { bug = "OtRed", design = "OtOrange", question = "OtAmber" }
+
 -- The tour's page: what the change does, the situations that end
 -- differently, then each step over the code it is about, read from top to
 -- bottom. It is markdown, so your renderer draws its headings and its
--- names from the code, and each step's code is a fenced block in the
--- file's language, colored as code; the line numbers and the + and - are
--- drawn beside it, not in it. While Claude is at it, what it has written
+-- names from the code. Each step's code is a fenced block with no
+-- language, colored by syntax() as its file has it, never by markdown
+-- reading the excerpt alone, where a removed line's open string runs on
+-- into the added ones; the line numbers and the + and - are drawn beside
+-- it, not in it. While Claude is at it, what it has written
 -- so far, over a machine to watch. Written again whenever more lands,
 -- your place kept.
 local tour_ns = api.nvim_create_namespace("ot.tour")
@@ -1504,15 +1649,21 @@ tour_page = function()
     S.tourbuf = buf
     prose(buf)
     map_keys(buf, "Tour", tour_acts)
+    map_keys(buf, "Selection", tour_acts)
   end
   local info = vim.fn.getwininfo(S.code)[1]
   local w = math.max(20, math.min(84, info.width - info.textoff - 2))
   -- A line is its text, the colors on parts of it, what is drawn before it
-  -- (a code line's number and mark) and the band behind it.
-  local lines, marks, first = {}, {}, {}
+  -- (a code line's number and mark) and the band behind it. A step's lines
+  -- are about its line in the file, and each of its code lines about itself,
+  -- so a comment written on them lands there.
+  local lines, marks, first, at, within = {}, {}, {}, {}, nil
+  -- Each finding's first line in the list of what to raise.
+  local raised = {}
   local function put(text, m)
     lines[#lines + 1] = text
     marks[#lines] = m
+    at[#lines] = within
   end
   local function para(text)
     for _, l in ipairs(wrap(text, w)) do
@@ -1544,28 +1695,45 @@ tour_page = function()
     put("")
   end
   local dir = shared_dir()
-  -- A step of the walk or a design flag: its title, where it is, what
-  -- Claude says, then its code. What to check, or what to do instead,
-  -- stands apart, where the eye lands after the words.
+  -- Lines that stand apart under what Claude says of a finding, where the
+  -- eye lands after the words: what to do instead, what Claude ran or read
+  -- that shows it, then the comment you'd leave, in your voice.
+  local function apart(f)
+    for _, a in ipairs({ { "→ ", f.instead, "OtGreen", "OtGreen" }, { "checked  ", f.proof, "OtFaint", "OtDim" }, { "say  ", f.comment, "OtTeal", "OtText" } }) do
+      for j, l in ipairs((a[2] or "") ~= "" and wrap(a[2], w - W(a[1])) or {}) do
+        put(l, { lead = { { j == 1 and a[1] or (" "):rep(W(a[1])), a[3] } }, hl = a[4] })
+      end
+    end
+  end
+  -- A code line's colors, from its side of its file: the new text the
+  -- review has, or the old text the tour sends for a removed line.
+  local function painted(s, l)
+    local side = (l.n and "+" or "-") .. s.path
+    S.syntax[side] = S.syntax[side] or syntax(l.n and S.d.files[s.file].text or t.was[s.path], s.path)
+    return S.syntax[side][l.n or l.old]
+  end
+  -- A step of the walk or a finding: its title, where it is, what Claude
+  -- says, then its code.
   local stops = {}
-  local function stop(s, head, apart)
+  local function stop(s, head, finding)
     stops[#stops + 1] = s
     first[#stops] = #lines + 1
+    local its = { file = s.file, line = s.line }
+    within = its
     put(head)
     put(("%s:%d"):format(s.path:sub(#dir + 1), s.line), { hl = "OtFaint" })
     put("")
     para(s.says)
-    if apart then
+    if finding then
       put("")
-      for j, l in ipairs(wrap(apart[2], w - 2)) do
-        put(l, { lead = { { j == 1 and apart[1] or "  ", apart[3] } }, hl = apart[3] })
-      end
+      apart(s)
     end
     put("")
-    put("```" .. (vim.filetype.match({ filename = s.path }) or ""))
+    put("```")
     -- The change is what is lit: the lines round it fade, the words a line
     -- changed are brighter on its band, and ▶ is the line it is about.
     for _, l in ipairs(s.code) do
+      within = l.n and { file = s.file, line = l.n } or { file = s.file, old = l.old }
       put(l.text, {
         lead = {
           { l.n == s.line and "▶" or " ", "OtTeal" },
@@ -1575,44 +1743,55 @@ tour_page = function()
         band = l.mark == "+" and "OtAdd" or l.mark == "-" and "OtDelBand" or nil,
         hl = l.mark == " " and "OtDim" or nil,
         words = l.words and l.words[2] > l.words[1] and { l.words[1], l.words[2], l.mark == "+" and "OtAddWord" or "OtDelWord" } or nil,
+        code = painted(s, l),
       })
     end
+    within = its
     put("```")
     if (s.beyond or 0) > 0 then
       put(("%d more changed %s here. enter reads them in the file."):format(s.beyond, s.beyond == 1 and "line" or "lines"), { hl = "OtFaint" })
     end
+    within = nil
     put("")
   end
-  -- What Claude flagged in the design is said whole before the walk, what
-  -- is wrong and what to do instead, so you read the code knowing it. The
-  -- code that proves it comes after the walk.
-  if #(t.flags or {}) > 0 then
-    put("## Design flags")
-    for _, f in ipairs(t.flags) do
-      put("")
-      put("⚑ " .. f.title, { hl = "OtRed" })
-      para(f.says)
-      if f.instead ~= "" then
-        for j, l in ipairs(wrap(f.instead, w - 2)) do
-          put(l, { lead = { { j == 1 and "→ " or "  ", "OtGreen" } }, hl = "OtGreen" })
-        end
-      end
-    end
+  -- What Claude would raise is said whole before the walk, each under the
+  -- name of its kind, so you read the code knowing it; the code that shows
+  -- it comes after the walk. Claude writes it last, so until it is done an
+  -- empty list says nothing.
+  local findings = t.findings or {}
+  local walked = #(t.steps or {}) > 0 and not t.writing
+  if #findings > 0 or walked then
+    put("## To raise")
     put("")
+    if t.checking then
+      put("Claude is checking what it would raise, reading the code round the change.", { hl = "OtTeal" })
+      put("")
+    elseif #findings == 0 then
+      put("Nothing Claude could prove.", { hl = "OtDim" })
+      put("")
+    end
+    for k, f in ipairs(findings) do
+      raised[k] = #lines + 1
+      local title, hl = f.heading, RAISED[f.kind]
+      put(title, { hl = hl })
+      para(f.says)
+      apart(f)
+      put("")
+    end
   end
   for i, s in ipairs(t.steps or {}) do
-    stop(s, ("## %d  %s"):format(i, (s.title or "") ~= "" and s.title or s.path:match("[^/]*$")), (s.ask or "") ~= "" and { "? ", s.ask, "OtAmber" } or nil)
+    stop(s, ("## %d  %s"):format(i, (s.title or "") ~= "" and s.title or s.path:match("[^/]*$")))
   end
-  for _, f in ipairs(t.flags or {}) do
-    stop(f, "## ⚑  " .. f.title, f.instead ~= "" and { "→ ", f.instead, "OtGreen" } or nil)
+  for _, f in ipairs(findings) do
+    stop(f, "## " .. f.heading, true)
   end
   local wait_at
-  if t.reading then
+  if t.reading and not walked then
     wait_at = #lines + 1
-    for _, l in ipairs(wrap(#(t.steps or {}) > 0 and "Claude is writing the next step…" or "Claude is reading the change. A minute or two of thought, then it writes.", w)) do
+    for _, l in ipairs(wrap(#(t.steps or {}) > 0 and "Claude is writing the next step…" or "Claude is reading the change.", w)) do
       put(l, { hl = "OtTeal" })
     end
-  elseif t.steps then
+  elseif t.steps and not t.reading then
     put("That is the tour. The list has every symbol, and what you have viewed is still yours to mark.", { hl = "OtDim" })
   end
   local view = api.nvim_win_get_buf(S.code) == buf and api.nvim_win_call(S.code, vim.fn.winsaveview)
@@ -1627,6 +1806,9 @@ tour_page = function()
   vim.bo[buf].modifiable = false
   api.nvim_buf_clear_namespace(buf, tour_ns, 0, -1)
   for l, m in pairs(marks) do
+    for _, c in ipairs(m.code or {}) do
+      api.nvim_buf_set_extmark(buf, tour_ns, l - 1, c[1], { end_col = c[2], hl_group = c[3], priority = c[4] })
+    end
     if m.hl then
       api.nvim_buf_set_extmark(buf, tour_ns, l - 1, 0, { end_col = #lines[l], hl_group = m.hl, priority = 300 })
     end
@@ -1650,7 +1832,7 @@ tour_page = function()
       vim.fn.winrestview(view)
     end)
   end
-  S.tour_first, S.tour_stops = first, stops
+  S.tour_first, S.tour_stops, S.tour_at, S.tour_raised = first, stops, at, raised
   waiting(buf, wait_at)
   return buf
 end
@@ -1679,8 +1861,8 @@ end
 -- enter on the tour's page: the file of the step you are reading, at its
 -- line, under what Claude says of it. Shown under the tour's own row, so
 -- the list stays there and ] walks that file's hunks from the step.
-local function into_step()
-  local i = step_here()
+local function into_step(i)
+  i = i or step_here()
   if not i then
     return
   end
@@ -1692,6 +1874,33 @@ local function into_step()
   api.nvim_buf_clear_namespace(buf, here_ns, 0, -1)
   local info = vim.fn.getwininfo(S.code)[1]
   center(s.line, s.line, #step_rows(i, info.width - info.textoff), s.line)
+end
+
+-- c on the tour: into the file at the finding the cursor is on, in the
+-- list of what to raise or at its code, with its comment copied to paste
+-- in the comment you write there.
+local function comment_raised()
+  local at, found = api.nvim_win_get_cursor(S.code)[1], S.tour.findings or {}
+  local walked = #(S.tour.steps or {})
+  local k = (step_here() or 0) > walked and step_here() - walked or nil
+  for j, line in ipairs(S.tour_raised or {}) do
+    if line <= at and at < (S.tour_first[1] or math.huge) then
+      k = j
+    end
+  end
+  local f = k and found[k]
+  if not f then
+    S.say = { "put the cursor on something to raise", "OtAmber" }
+    return render()
+  end
+  into_step(walked + k)
+  if (f.comment or "") == "" then
+    S.say = { "no comment drafted for this one; ␣mT tours it again", "OtAmber" }
+  else
+    vim.fn.setreg("+", f.comment)
+    S.say = { "comment copied · ␣mc writes one here", "OtGreen" }
+  end
+  render()
 end
 
 local function open()
@@ -1756,27 +1965,17 @@ local function viewed()
   if not resting(r) or r.kind == "overview" or r.kind == "tour" then
     return
   end
-  local mark, path = thing(r).mark, S.d.viewed_path
-  S.viewed[mark] = (not S.viewed[mark]) or nil
-  local all = {}
-  local f = io.open(path, "r")
-  if f then
-    for l in f:lines() do
-      all[l] = l ~= "" or nil
-    end
-    f:close()
+  -- v marks the row and everything its fold opens to, and once all of it
+  -- is viewed, clears all of it.
+  local marks = fold_marks(r)
+  local done = true
+  for _, m in ipairs(marks) do
+    done = done and S.viewed[m]
   end
-  all[mark] = S.viewed[mark]
-  local keep = vim.tbl_keys(all)
-  table.sort(keep)
-  vim.fn.mkdir(vim.fs.dirname(path), "p")
-  local tmp = path .. ".nvim"
-  local w = io.open(tmp, "w")
-  if w then
-    w:write(#keep > 0 and (table.concat(keep, "\n") .. "\n") or "")
-    w:close()
-    uv.fs_rename(tmp, path)
+  for _, m in ipairs(marks) do
+    S.viewed[m] = (not done) or nil
   end
+  keep(marks)
   render()
 end
 
@@ -2093,12 +2292,18 @@ local function box(o)
   end
 end
 
--- Where the code's cursor is, as the review names it: a file and its line,
--- or the overview and what its line is.
-local function spot()
-  local buf, line = api.nvim_get_current_buf(), api.nvim_win_get_cursor(0)[1]
+-- Where a line of the code's window is, the cursor's unless given, as the
+-- review names it: a file and its line (its old one, for a removed line on
+-- the tour's page), or the overview and what its line is. The tour's page
+-- outside a step is the MR's as a whole, as the overview is.
+local function spot(line)
+  local buf = api.nvim_get_current_buf()
+  line = line or api.nvim_win_get_cursor(0)[1]
   if buf == S.overview then
     return { overview = true, what = S.overview_at[line] or {} }
+  end
+  if buf == S.tourbuf then
+    return S.tour_at[line] or { overview = true, what = {} }
   end
   local f = file_of(buf)
   return f and { file = f, line = line } or nil
@@ -2109,7 +2314,8 @@ local function draft_at(here)
     return here.what.draft
   end
   for _, d in ipairs(S.drafts) do
-    if d.file == here.file and d.line == here.line and not d.reply_to then
+    -- A draft on a removed line has no new one, so its old one tells it.
+    if d.file == here.file and d.line == here.line and (d.line or d.old == here.old) and not d.reply_to then
       return d
     end
   end
@@ -2144,15 +2350,17 @@ end
 local function comment()
   -- Outside visual mode, "v" is the cursor's line too.
   local v, cursor = vim.fn.line("v"), vim.fn.line(".")
-  local first, last = math.min(v, cursor), math.max(v, cursor)
   if api.nvim_get_mode().mode:find("^[vV\22]") then
     vim.cmd.normal({ api.nvim_replace_termcodes("<Esc>", true, false, true), bang = true })
   end
-  local here = spot()
+  -- The selection as the file numbers it. On the tour's page it can run
+  -- past one step's code, and is then just its last line.
+  local here, top = spot(math.max(v, cursor)), spot(math.min(v, cursor))
   if not here then
     return
   end
-  local d = first == last and draft_at(here)
+  local first = top and top.file == here.file and top.line and here.line and top.line < here.line and top.line or nil
+  local d = not first and draft_at(here)
   if d then
     return box({
       title = function()
@@ -2164,14 +2372,16 @@ local function comment()
       end,
     })
   end
-  local where = here.overview and "the MR" or (first == last and ("line " .. last) or ("lines %d to %d"):format(first, last))
+  local where = here.overview and "the MR"
+    or here.old and ("removed line " .. here.old)
+    or first and ("lines %d to %d"):format(first, here.line)
+    or ("line " .. here.line)
   box({
     title = function()
       return ("comment on %s · :w %s · q drops it"):format(where, sends())
     end,
     send = function(body)
-      local from = first < last and first or nil
-      send({ op = "comment", file = here.file, line = here.file and last, from = from, body = body }, S.d.mine and "sent" or "draft saved")
+      send({ op = "comment", file = here.file, line = here.line, old = here.old, from = first, body = body }, S.d.mine and "sent" or "draft saved")
     end,
   })
 end
@@ -2350,6 +2560,17 @@ local function web()
   vim.ui.open(S.d.url)
 end
 
+-- ctrl+\: the MR's Claude in its Rex tab, in place of this one; Rex's own
+-- Navigate Back comes back to the review as you left it.
+local function claude()
+  call({ op = "show", address = vim.env.OT_CLAUDE }, function(a)
+    if not a or a.error then
+      S.say = { "couldn't show the Claude on this MR: " .. ((a and a.error) or "ot didn't answer"), "OtAmber" }
+      render()
+    end
+  end)
+end
+
 -- y: the symbol as you'd name it to Claude or in Slack.
 local function copy()
   local r = current()
@@ -2363,9 +2584,78 @@ local function copy()
   render()
 end
 
+-- <leader>my on the tour: what Claude would raise, whole, as ot words it
+-- (tour::paste).
+local function copy_raised()
+  local found = S.tour.findings or {}
+  if S.tour.checking or #found == 0 then
+    S.say = { S.tour.checking and "Claude is still checking what to raise" or "nothing to raise", "OtAmber" }
+    render()
+    return
+  end
+  vim.fn.setreg("+", S.tour.paste)
+  S.say = { ("copied what to raise on !%d"):format(S.d.iid), "OtGreen" }
+  render()
+end
+
+-- /: a row of the list picked by name, closed ones too, which aren't in
+-- the list's text for vim's own search to find; the rows over it open.
+-- Your picker (vim.ui.select) does the narrowing. A symbol under several
+-- is offered once, where it first hangs.
+local function find()
+  local picks, seen = {}, {}
+  local function walk(path)
+    local s = S.d.symbols[path[#path]]
+    if seen[path[#path]] or not shown(s.file) then
+      return
+    end
+    seen[path[#path]] = true
+    picks[#picks + 1] = { path = path, id = "s:" .. table.concat(path, "/"), name = s.name, file = s.file }
+    for _, k in ipairs(s.kids) do
+      walk(vim.list_extend(vim.list_extend({}, path), { k }))
+    end
+  end
+  if S.tab == "symbols" then
+    for _, r in ipairs(S.d.roots) do
+      walk({ r })
+    end
+    for i, l in ipairs(S.d.loose) do
+      if shown(l.file) then
+        picks[#picks + 1] = { id = "l:" .. i, file = l.file }
+      end
+    end
+  else
+    for f in ipairs(S.d.files) do
+      if shown(f) then
+        picks[#picks + 1] = { id = "f:" .. f, file = f }
+      end
+    end
+  end
+  vim.ui.select(picks, {
+    prompt = S.tab,
+    format_item = function(r)
+      local path = S.d.files[r.file].path
+      return r.name and ("%s  %s"):format(r.name, path:match("[^/]*$")) or path
+    end,
+  }, function(r)
+    if not r then
+      return
+    end
+    for j = 1, #(r.path or {}) - 1 do
+      S.open[table.concat(r.path, "/", 1, j)] = true
+    end
+    S.at = r.id
+    api.nvim_set_current_win(S.list)
+    render()
+  end)
+end
+
 list_acts = {
   Music = player,
+  Find = find,
   Web = web,
+  -- Only when the MR has a Claude.
+  Attach = vim.env.OT_CLAUDE and claude,
   Copy = copy,
   Down = function()
     step(1)
@@ -2407,6 +2697,7 @@ list_acts = {
 -- the review's.
 code_acts = {
   Music = player,
+  Attach = list_acts.Attach,
   NextHunk = list_acts.NextHunk,
   PrevHunk = list_acts.PrevHunk,
   NextStep = list_acts.NextStep,
@@ -2423,9 +2714,15 @@ code_acts = {
 }
 
 tour_acts = {
+  Attach = list_acts.Attach,
   NextStep = list_acts.NextStep,
   PrevStep = list_acts.PrevStep,
-  Into = into_step,
+  Into = function()
+    into_step()
+  end,
+  Comment = comment,
+  Copy = copy_raised,
+  CommentRaised = comment_raised,
   Leave = leave,
 }
 
@@ -2708,6 +3005,7 @@ local function setup()
         S.at = "tour"
       elseif S.tourbuf then
         tour_page()
+        read_tour()
       end
       render()
     end

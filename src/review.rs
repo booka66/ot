@@ -3,8 +3,10 @@
 //! changed symbols as a tree of what uses what (seam's table), and for each
 //! row a reviewer can rest on, the hunks it walks and the mark v leaves.
 //! No IO.
-use seam_core::kinds::kind_of;
-use seam_core::{Lang, Rules};
+use seam::kinds::kind_of;
+use seam::lang::Languages;
+use seam::table::Row;
+use seam::{FileChange, Status};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -143,8 +145,14 @@ pub struct Symbol {
     /// The line its keyword is on, on the new side: `new` begins with the
     /// doc comment above it. For a removed symbol, where its hunk lands.
     pub at: u32,
+    /// seam found the text before its body changed, not only the body, so
+    /// what names it may break.
+    pub signature: bool,
     /// The changed symbols it uses, in the order it mentions them.
     pub uses: Vec<usize>,
+    /// Those of `uses` the change newly mentions: rewiring, as against
+    /// behaviour.
+    pub new_uses: Vec<usize>,
     /// Its changed members, for a class.
     pub members: Vec<usize>,
     /// The file of its other place, when the change took it from one file
@@ -180,40 +188,21 @@ pub enum ListRow {
     File(usize),
 }
 
-/// seam's language rules, built once; the files are compiled in.
-pub fn rules() -> &'static Rules {
-    static RULES: OnceLock<Rules> = OnceLock::new();
-    RULES.get_or_init(|| {
-        let langs = [
-            (
-                "python.yml",
-                include_str!("../seam-core/languages/python.yml"),
-            ),
-            (
-                "rust.yml",
-                include_str!("../seam-core/languages/rust.yml"),
-            ),
-            (
-                "typescript.yml",
-                include_str!("../seam-core/languages/typescript.yml"),
-            ),
-        ];
-        let langs = langs
-            .iter()
-            .map(|(n, y)| Lang::new(n, y))
-            .collect::<Result<Vec<_>, _>>()
-            .expect("seam's language files");
-        Rules::new(langs).expect("seam's language files")
+/// seam's languages, their rules compiled once.
+pub fn rules() -> &'static Languages {
+    static LANGUAGES: OnceLock<Languages> = OnceLock::new();
+    LANGUAGES.get_or_init(|| {
+        let languages = Languages::new(vec![]).expect("seam's language files");
+        // seam compiles the rules on first use; this is that use.
+        languages.scanner().expect("seam's language files");
+        languages
     })
 }
 
-/// Files no bigger than this are read for symbols, as seam does.
-const SEAM_MAX: usize = 262_144;
-
 pub fn review(sides: &Sides) -> Review {
     let mut files = read_files(sides);
-    let table = seam_table(sides, &files);
-    let (mut symbols, mut roots, loose) = read_symbols(&table, &files);
+    let (rows, reading) = seam_table(sides, &files);
+    let (mut symbols, mut roots, loose) = read_symbols(&rows, &reading, &files);
     mark_moves(&mut files, &mut symbols, &mut roots);
     Review {
         files,
@@ -225,8 +214,7 @@ pub fn review(sides: &Sides) -> Review {
 
 /// Every changed file, by path, with the diff drawn on it.
 fn read_files(sides: &Sides) -> Vec<File> {
-    // Per file, which old lines went and which new ones came.
-    let changed = seam_core::hunks::read(&sides.diff);
+    let changed = changed_lines(&sides.diff);
     let mut files: Vec<File> = sides
         .status
         .lines()
@@ -265,87 +253,98 @@ fn read_files(sides: &Sides) -> Vec<File> {
     files
 }
 
-/// seam's table of the change: a tab-separated line per changed symbol,
-/// then one per file with lines no symbol claims.
-fn seam_table(sides: &Sides, files: &[File]) -> String {
-    // seam wants numstat only for the files it reads no symbols from.
-    let numstat: String = files
-        .iter()
-        .map(|f| format!("{}\t{}\t{}\n", f.adds, f.dels, f.path))
-        .collect();
-    seam_core::table(
-        rules(),
-        &seam_core::Change {
-            status: &sides.status,
-            numstat: &numstat,
-            diff: &sides.diff,
-            old: &sides.old,
-            new: &sides.new,
-            kinds: None,
-            max_bytes: SEAM_MAX,
-        },
-    )
+/// A file's lines git's diff added and removed, by their numbers on each
+/// side. git's, not seam's own diff, since GitLab places a comment by git's.
+#[derive(Default)]
+struct Changed {
+    add: HashSet<u32>,
+    del: HashSet<u32>,
 }
 
-/// A line of seam's table, its columns named (seam-core's table.rs writes
-/// them, in `emit`).
-struct TableRow<'a> {
-    path: &'a str,
-    /// "file" for lines no symbol claims; else the kind of declaration.
-    rule: &'a str,
-    name: &'a str,
-    /// The class a member is in; empty for anything else.
-    parent: &'a str,
-    /// Its lines on the side it is on: the new side, unless it was removed.
-    on_new_side: bool,
-    lines: Range<u32>,
-    /// Where its keyword is, on the new side.
-    open: u32,
-    /// For a symbol still there, its lines before the change.
-    base_lines: Range<u32>,
-    adds: u32,
-    dels: u32,
-    /// The symbols it uses, as "path#name" ids joined by "|".
-    uses: &'a str,
-    /// Nothing else changed uses it, so it heads the list.
-    root: bool,
-}
-
-impl<'a> TableRow<'a> {
-    fn parse(line: &'a str) -> Option<TableRow<'a>> {
-        let c: Vec<&str> = line.split('\t').collect();
-        if c.len() < 19 {
-            return None;
-        }
-        let num = |i: usize| c[i].parse::<u32>().unwrap_or(0);
-        // A first and last line, or none for a side it isn't on.
-        let lines = |first: usize, last: usize| {
-            if c[first].is_empty() {
-                0..0
-            } else {
-                num(first)..num(last) + 1
+/// A unified diff's changed lines, by the path each file has on the new side
+/// (the old one for a file that went).
+fn changed_lines(diff: &str) -> HashMap<String, Changed> {
+    let mut files: HashMap<String, Changed> = HashMap::new();
+    let (mut old_path, mut path) = (String::new(), String::new());
+    // The next line on each side, and how many the hunk still has.
+    let (mut o, mut n, mut left_o, mut left_n) = (0u32, 0u32, 0u32, 0u32);
+    for line in diff.split('\n') {
+        // Inside a hunk a line is the hunk's whatever it opens with: a line
+        // that went and began "-- " is not the next file's header.
+        if left_o > 0 || left_n > 0 {
+            let c = files.entry(path.clone()).or_default();
+            match line.as_bytes().first() {
+                Some(b'-') => {
+                    c.del.insert(o);
+                    (o, left_o) = (o + 1, left_o - 1);
+                }
+                Some(b'+') => {
+                    c.add.insert(n);
+                    (n, left_n) = (n + 1, left_n - 1);
+                }
+                Some(b'\\') => {}
+                _ => {
+                    (o, left_o) = (o + 1, left_o.saturating_sub(1));
+                    (n, left_n) = (n + 1, left_n.saturating_sub(1));
+                }
             }
-        };
-        Some(TableRow {
-            path: c[0],
-            rule: c[1],
-            name: c[2],
-            parent: c[3],
-            on_new_side: c[6] == "new",
-            lines: lines(7, 8),
-            open: num(9),
-            base_lines: lines(13, 14),
-            adds: num(10),
-            dels: num(11),
-            uses: c[17],
-            root: c[18] == "1",
-        })
+        } else if let Some(p) = line.strip_prefix("--- ") {
+            old_path = p.strip_prefix("a/").unwrap_or(p).to_string();
+        } else if let Some(p) = line.strip_prefix("+++ ") {
+            path = p.strip_prefix("b/").unwrap_or(p).to_string();
+            if path == "/dev/null" {
+                path = old_path.clone();
+            }
+        } else if let Some(header) = line.strip_prefix("@@ ") {
+            // "-first,count +first,count", a count of 1 left out.
+            let side = |t: Option<&str>| {
+                let mut p = t.unwrap_or("")[1..].split(',');
+                let first = p.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                (first, p.next().and_then(|x| x.parse().ok()).unwrap_or(1))
+            };
+            let mut w = header.split(' ');
+            (o, left_o) = side(w.next());
+            (n, left_n) = side(w.next());
+        }
     }
+    files
 }
 
-/// The symbols in seam's table, which of them head the list, and the files
-/// with lines no symbol claims.
-fn read_symbols(table: &str, files: &[File]) -> (Vec<Symbol>, Vec<usize>, Vec<Loose>) {
+/// seam's table of the change, a row per changed symbol and one per file
+/// with lines no symbol claims; and its top-level symbols' ids in the order
+/// seam reads them, a symbol before what it mentions.
+fn seam_table(sides: &Sides, files: &[File]) -> (Vec<Row>, Vec<String>) {
+    let languages = rules();
+    let bytes = |side: &HashMap<String, String>, path: &str| {
+        side.get(path).filter(|_| languages.reads(path)).map(|t| t.as_bytes().to_vec())
+    };
+    let changes: Vec<FileChange> = files
+        .iter()
+        .map(|f| FileChange {
+            path: f.path.clone(),
+            status: match f.status {
+                'A' => Status::Added,
+                'D' => Status::Removed,
+                _ => Status::Modified,
+            },
+            old: bytes(&sides.old, &f.path),
+            new: bytes(&sides.new, &f.path),
+            added: Some(f.adds.into()),
+            removed: Some(f.dels.into()),
+        })
+        .collect();
+    let kinds: HashMap<String, String> =
+        files.iter().map(|f| (f.path.clone(), f.kind.to_string())).collect();
+    // Its only failure is rules that don't compile, and rules() compiled them.
+    let rows = seam::table::build(&changes, languages, &kinds, seam::MAX_BYTES)
+        .expect("seam's language files");
+    let reading = seam::graph::build(&rows, &kinds, "", None, None).reading;
+    (rows, reading.threads.into_iter().flatten().collect())
+}
+
+/// The symbols in seam's table, which of them head the list in the order
+/// seam reads them, and the files with lines no symbol claims.
+fn read_symbols(rows: &[Row], reading: &[String], files: &[File]) -> (Vec<Symbol>, Vec<usize>, Vec<Loose>) {
     let file_index: HashMap<&str, usize> = files
         .iter()
         .enumerate()
@@ -356,60 +355,61 @@ fn read_symbols(table: &str, files: &[File]) -> (Vec<Symbol>, Vec<usize>, Vec<Lo
     let mut loose = vec![];
     // Top-level symbols by the id seam names them by in a row's uses.
     let mut by_id: HashMap<String, usize> = HashMap::new();
-    let mut uses: Vec<(usize, &str)> = vec![];
+    let mut uses: Vec<(usize, &Row)> = vec![];
     let mut class: Option<usize> = None;
-    for row in table.lines().filter_map(TableRow::parse) {
-        let Some(&file) = file_index.get(row.path) else {
+    let count = |n: Option<u64>| n.unwrap_or(0) as u32;
+    for row in rows {
+        let Some(&file) = file_index.get(row.path.as_str()) else {
             continue;
         };
-        if row.rule == "file" {
-            let (adds, dels) = (row.adds, row.dels);
+        let (adds, dels) = (count(row.added), count(row.removed));
+        if row.is_file() {
             loose.push(Loose { file, adds, dels });
             continue;
         }
-        let (new, old) = if row.on_new_side {
-            (row.lines.clone(), row.base_lines.clone())
-        } else {
-            (0..0, row.lines.clone())
+        let span = |s: Option<u32>, e: Option<u32>| match (s, e) {
+            (Some(s), Some(e)) => s..e + 1,
+            _ => 0..0,
         };
-        let key = if row.parent.is_empty() {
-            format!("{}#{}", row.path, row.name)
-        } else {
-            format!("{}#{}.{}", row.path, row.parent, row.name)
-        };
+        let (lines, base) = (span(row.start, row.end), span(row.base_start, row.base_end));
+        let (new, old) = if row.side == "new" { (lines, base) } else { (0..0, lines) };
+        let key = row.id();
         let i = symbols.len();
         symbols.push(Symbol {
             file,
-            name: row.name.to_string(),
-            kind: row.rule.to_string(),
+            name: row.name.clone(),
+            kind: row.kind.clone(),
             key: key.clone(),
-            adds: row.adds,
-            dels: row.dels,
+            adds,
+            dels,
             new,
             old,
-            at: row.open,
+            at: row.open.unwrap_or(0),
+            signature: row.change == "signature",
             uses: vec![],
+            new_uses: vec![],
             members: vec![],
             moved: None,
         });
         // seam lists a class's members right after it.
-        if row.parent.is_empty() {
+        if row.class.is_empty() {
             by_id.insert(key, i);
             class = Some(i);
-            uses.push((i, row.uses));
-            if row.root {
+            uses.push((i, row));
+            if row.root == Some(true) {
                 roots.push(i);
             }
         } else if let Some(c) = class {
             symbols[c].members.push(i);
         }
     }
-    for (i, ids) in uses {
-        symbols[i].uses = ids
-            .split('|')
-            .filter_map(|id| by_id.get(id).copied())
-            .collect();
+    let known = |ids: &[String]| ids.iter().filter_map(|id| by_id.get(id).copied()).collect();
+    for (i, row) in uses {
+        symbols[i].uses = known(&row.uses);
+        symbols[i].new_uses = known(&row.new_uses);
     }
+    let at: HashMap<&str, usize> = reading.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    roots.sort_by_key(|&i| at.get(symbols[i].key.as_str()));
     (symbols, roots, loose)
 }
 
@@ -536,6 +536,7 @@ fn mark_moves(files: &mut [File], symbols: &mut [Symbol], roots: &mut Vec<usize>
     roots.retain(|i| !gone.contains(i));
     for s in symbols.iter_mut() {
         s.uses.retain(|i| !gone.contains(i));
+        s.new_uses.retain(|i| !gone.contains(i));
         s.members.retain(|i| !gone.contains(i));
     }
 }
@@ -865,6 +866,27 @@ mod tests {
             names(&r.symbols[symbol(&r, "report")].uses),
             ["total", "count"]
         );
+    }
+
+    #[test]
+    fn a_symbol_says_if_its_signature_changed_and_which_uses_are_new() {
+        let r = review(&sides());
+        let report = &r.symbols[symbol(&r, "report")];
+        let new_uses: Vec<&str> = report.new_uses.iter().map(|&i| r.symbols[i].name.as_str()).collect();
+        // It used total before; count is a call this change adds.
+        assert_eq!(new_uses, ["count"]);
+        assert!(!report.signature);
+
+        let (old, new) = ("export function f(a: number) {\n  return a;\n}\n", "export function f(a: number, b = 1) {\n  return a;\n}\n");
+        let mut s = Sides {
+            status: "M\tsrc/f.ts\n".into(),
+            diff: "diff --git a/src/f.ts b/src/f.ts\n--- a/src/f.ts\n+++ b/src/f.ts\n@@ -1 +1 @@\n-export function f(a: number) {\n+export function f(a: number, b = 1) {\n".into(),
+            ..Default::default()
+        };
+        s.old.insert("src/f.ts".into(), old.into());
+        s.new.insert("src/f.ts".into(), new.into());
+        let r = review(&s);
+        assert!(r.symbols[symbol(&r, "f")].signature);
     }
 
     #[test]

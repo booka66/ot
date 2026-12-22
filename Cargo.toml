@@ -8,10 +8,11 @@ jiff = "0.2"
 ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-seam-core = { path = "seam-core" }
+seam = { git = "https://github.com/booka66/seam", rev = "d7c4284dd8380c4563b85ebc1a296b62df8ea07b" }
 unicode-width = "0.2"
 ureq = { version = "3", features = ["json"] }
 sha1_smol = "1.0.1"
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 insta = "1"

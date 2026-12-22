@@ -1,10 +1,11 @@
 //! What ot keeps between runs, under ~/.cache/ot/: per project the last
 //! answer GitLab gave and Linear's, so the next launch can draw before
-//! asking again, the stacks you asked it to land, v's viewed marks, and the
+//! asking again, the stacks you asked it to land, the projects z folded,
+//! v's viewed marks, and the
 //! review's own worktree; and for every project, the key log.
 use crate::keys::Act;
 use crate::land::Landing;
-use crate::model::{Snapshot, Ticket};
+use crate::model::{Seen, Snapshot, Ticket};
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -81,9 +82,20 @@ pub fn brief_dir(project: &str) -> PathBuf {
     dir(project).join("brief")
 }
 
-/// Where Claude tells an MR's tour (tour.rs), a run per base and head.
+/// Where Haiku names Claudes' tabs (tabname::name).
+pub fn tab_name_dir(project: &str) -> PathBuf {
+    dir(project).join("tab")
+}
+
+/// Where Claude tells MRs' tours, each in its own run (tour::run).
 pub fn tour_dir(project: &str) -> PathBuf {
     dir(project).join("tour")
+}
+
+/// What an MR's tours have raised so far (tour::Raised), apart from the
+/// tours, which go when their head does.
+pub fn raised_path(project: &str, iid: u64) -> PathBuf {
+    dir(project).join("raised").join(format!("{iid}.json"))
 }
 
 /// Where Claude reads a stack being landed (judge.rs), a run per landing.
@@ -121,6 +133,36 @@ pub fn save_tickets(project: &str, tickets: &[Ticket]) -> Result<(), String> {
     )
 }
 
+/// The projects z folded down to their name on the board; none when it
+/// can't be read.
+pub fn folded(project: &str) -> HashSet<String> {
+    std::fs::read(dir(project).join("folded.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_folded(project: &str, shut: &HashSet<String>) -> Result<(), String> {
+    write(
+        &dir(project).join("folded.json"),
+        &serde_json::to_vec(shut).map_err(|e| format!("cache: {e}"))?,
+    )
+}
+
+/// When you last looked at each Claude. The first run starts keeping them
+/// now, so what was already quiet then is read.
+pub fn seen(project: &str) -> Seen {
+    let path = dir(project).join("seen.json");
+    match std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+        Some(seen) => seen,
+        None => Seen { since: jiff::Timestamp::now().as_second(), ..Seen::default() },
+    }
+}
+
+pub fn save_seen(project: &str, seen: &Seen) -> Result<(), String> {
+    write(&dir(project).join("seen.json"), &serde_json::to_vec(seen).map_err(|e| format!("cache: {e}"))?)
+}
+
 /// The stacks being landed; none when there are none, or they can't be read.
 pub fn landings(project: &str) -> Vec<Landing> {
     std::fs::read(dir(project).join("landing.json"))
@@ -141,6 +183,15 @@ pub fn save_landings(project: &str, landings: &[Landing]) -> Result<(), String> 
 /// one MR of a stack is read in all.
 pub fn viewed_path(project: &str) -> PathBuf {
     dir(project).join("viewed")
+}
+
+/// Takes `mark` off v's marks, so what it marked shows unread again.
+pub fn unview(project: &str, mark: &str) {
+    let path = viewed_path(project);
+    if let Ok(all) = std::fs::read_to_string(&path) {
+        let kept: String = all.lines().filter(|l| *l != mark).map(|l| format!("{l}\n")).collect();
+        let _ = std::fs::write(&path, kept);
+    }
 }
 
 pub fn viewed(project: &str) -> HashSet<String> {

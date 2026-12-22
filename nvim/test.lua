@@ -94,7 +94,16 @@ api.nvim_win_set_width(list_win, 12)
 vim.cmd.doautocmd("VimResized")
 check(has(list(), "^▸ · report 2 +1 +%+1 +−1 *$"), "a narrowed list keeps report whole on one line")
 check(has(list(), "^  · …/sum%.ts .*✓$"), "but cuts the import's file to its name rather than widen for its folder")
-check(api.nvim_win_get_width(list_win) == 25, "and is just wide enough for report, got " .. api.nvim_win_get_width(list_win))
+check(api.nvim_win_get_width(list_win) == 27, "and is just wide enough for report, got " .. api.nvim_win_get_width(list_win))
+-- On a screen too narrow for that, the list stops at 45% of it and a
+-- name goes on under itself rather than lose its end.
+local columns = vim.o.columns
+vim.o.columns = 50
+api.nvim_win_set_width(list_win, 12)
+vim.cmd.doautocmd("VimResized")
+check(api.nvim_win_get_width(list_win) <= 22, "the list stops at 45% of the screen, got " .. api.nvim_win_get_width(list_win))
+check(has(list(), "^▸ · repo") and has(list(), "^    r?t"), "and report goes on to the line under it, got " .. vim.inspect(list()))
+vim.o.columns = columns
 api.nvim_win_set_width(list_win, 30)
 vim.cmd.doautocmd("VimResized")
 -- The review opens on what the MR says it does.
@@ -191,12 +200,46 @@ check(code_line() == 8, "and ] starts over at report's first hunk")
 press("l")
 l = list()
 check(has(l, "^├─   · total"), "l opens report to what it uses, rails and all")
-check(has(l, "count"), "count is under report too")
+check(has(l, "^└⇢   %+ count"), "count, a call report newly makes, hangs off a ⇢ rail")
 press("j")
 check(api.nvim_get_current_line():find("total") ~= nil, "j moves to total")
 check(code_line() == 3, "the code shows total from its first line, got " .. code_line())
 press("h")
 check(api.nvim_get_current_line():find("report") ~= nil and not has(list(), "total"), "h from under report closes it")
+
+-- v on a closed row views it and everything under its fold; v again clears it all.
+press("v")
+press("l")
+check(has(list(), "^▾ · report.*✓$") and has(list(), "^├─   · total.*✓$") and has(list(), "^└⇢   %+ count.*✓$"), "v views report, total and count, got " .. vim.inspect(list()))
+press("v")
+check(not has(list(), "report.*✓$") and not has(list(), "total.*✓$") and not has(list(), "count.*✓$"), "v again unviews all three")
+press("h")
+-- Closed, report says how much of its fold is viewed.
+press("l")
+press("j")
+press("v")
+press("h")
+check(has(list(), "^▸ · report.* 1/3$"), "with total viewed, closed report says 1/3, got " .. vim.inspect(list()))
+press("l")
+press("j")
+press("v")
+press("h")
+
+-- / picks a symbol by name, through your picker, closed ones too, and
+-- lands on it with what it hangs under opened.
+local offered
+vim.ui.select = function(items, opts, choose)
+  offered = vim.tbl_map(opts.format_item, items)
+  for _, it in ipairs(items) do
+    if it.name == "total" then
+      return choose(it)
+    end
+  end
+end
+press("/")
+check(offered and has(offered, "^total  sum%.ts$") and has(offered, "^report  sum%.ts$"), "/ offers every symbol, closed ones too, got " .. vim.inspect(offered))
+check(api.nvim_get_current_line():find("total") ~= nil and has(list(), "^├─   · total"), "/ lands on the symbol picked, report opened over it")
+press("h")
 
 press("?")
 check(has(list(), "^%] +next hunk"), "? shows the keys in the list's place")
@@ -411,7 +454,7 @@ end
 local function land(tour)
   vim.fn.writefile({ vim.json.encode(tour) }, vim.env.OT_TOUR)
 end
-local code_of = { { mark = " ", n = 7, text = "export function report(items: number[]) {" }, { mark = "-", text = "  return 1;" }, { mark = "+", n = 8, text = "  return total(items);" } }
+local code_of = { { mark = " ", n = 7, text = "export function report(items: number[]) {" }, { mark = "-", old = 13, text = "  return 1;" }, { mark = "+", n = 8, text = "  return `total ${total(items)} of ${count(items)}`;" } }
 -- It lands while you read a file, so only its row appears.
 land({ reading = true, summary = "", cases = {}, steps = {} })
 vim.wait(2000, function()
@@ -430,24 +473,65 @@ local function machine()
 end
 vim.wait(2000, machine, 10)
 check((machine() or 0) > 6, "a machine runs on the page while Claude reads, got " .. tostring(machine()))
+-- nvim alone reads no typescript, so lua reads sum.ts in its place. In the
+-- file before the change the removed line sat in a long string, which the
+-- excerpt alone never shows.
+vim.treesitter.language.register("lua", "typescript")
+local was = {}
+for i = 1, 11 do
+  was[i] = ""
+end
+vim.list_extend(was, { "s = [[", "  return 1;", "]]" })
+-- The walk lands before what Claude would raise, which it is still checking.
+land({ reading = true, checking = true, summary = "It counts.", cases = {}, steps = { { file = 2, path = "src/sum.ts", line = 4, says = "Summing is one call now.", code = {} } }, findings = {}, was = {} })
+vim.wait(2000, function()
+  return has(page(), "Summing is one call now")
+end, 10)
+check(has(page(), "^Claude is checking what it would raise") and has(page(), "Summing is one call now") and not has(page(), "That is the tour"), "the walk reads while Claude still checks what to raise, got " .. table.concat(page(), " / "))
+check(has(list_lines(), "The tour +1 steps, Claude is checking…"), "the tour's row says Claude is checking")
 land({
+  was = { ["src/sum.ts"] = was },
   summary = "The report says how many items there were.",
   cases = { { when = "A report of no items", before = "It said total 0.", now = "It says total 0 of 0." } },
   steps = {
-    { file = 2, path = "src/sum.ts", line = 8, title = "The report counts", says = "The report counts too.", ask = "Is one call enough?", beyond = 3, code = code_of },
+    { file = 2, path = "src/sum.ts", line = 8, title = "The report counts", says = "The report counts too.", beyond = 3, code = code_of },
     { file = 2, path = "src/sum.ts", line = 4, says = "Summing is one call now.", code = {} },
   },
-  flags = { { file = 2, path = "src/sum.ts", line = 8, title = "One thing, two names", says = "It is total here and count there.", instead = "Call both total.", code = code_of } },
+  findings = {
+    { kind = "design", heading = "⚑ Design · One thing, two names", file = 2, path = "src/sum.ts", line = 8, title = "One thing, two names", says = "It is total here and count there.", instead = "Call both total.", proof = "git grep finds both names.", comment = "could we call both total?", code = code_of },
+    { kind = "question", heading = "? Ask alex · Is one call enough?", file = 2, path = "src/sum.ts", line = 4, title = "Is one call enough?", says = "Big lists sum slowly.", instead = "", proof = "", code = {} },
+  },
+  mark = "tour#base-head",
+  paste = "MR !301 Count\n\nwhat to raise",
 })
 vim.wait(2000, function()
-  return has(list_lines(), "The tour +2 steps, 1 ⚑")
+  return has(list_lines(), "The tour +2 steps, 2 to raise")
 end, 10)
-check(has(list_lines(), "The tour +2 steps, 1 ⚑"), "the tour's row counts its steps and flags")
-check(has(page(), "^⚑ One thing, two names$") and has(page(), "^## ⚑  One thing, two names$") and #vim.tbl_filter(function(l) return l == "It is total here and count there." or l == "Call both total." end, page()) == 4, "a design flag says what is wrong and what to do instead before the walk, and again with its code after it")
+check(has(list_lines(), "The tour +2 steps, 2 to raise"), "the tour's row counts its steps and what Claude would raise")
+check(has(page(), "^⚑ Design · One thing, two names$") and has(page(), "^## ⚑ Design · One thing, two names$") and #vim.tbl_filter(function(l) return l == "It is total here and count there." or l == "Call both total." or l == "git grep finds both names." end, page()) == 6, "a finding says its kind, what is wrong, what to do instead and what Claude checked before the walk, and again with its code after it")
+check(has(page(), "^%? Ask alex · Is one call enough%?$"), "a question is put to the author by name, got " .. table.concat(page(), " / "))
 check(machine() == nil, "the machine stops when the tour lands")
+local marks = io.open(vim.fs.dirname(vim.env.OT_REVIEW) .. "/viewed", "r")
+check(marks ~= nil and marks:read("a"):find("tour#base-head\n", 1, true) ~= nil, "the whole tour, shown on its page, is kept read with v's marks")
+if marks then
+  marks:close()
+end
 check(has(page(), "A report of no items") and has(page(), "^  It says total 0 of 0%."), "the page tells the cases that end differently")
-check(has(page(), "^```typescript$") and has(page(), "^  return total%(items%);$") and has(page(), "^  return 1;$"), "a step is over its own code, in its language, got " .. table.concat(page(), " / "))
-check(has(page(), "^Is one call enough%?$") and has(page(), "^3 more changed lines here"), "a step's question and what its code leaves out are said")
+check(has(page(), "^```$") and vim.tbl_contains(page(), "  return `total ${total(items)} of ${count(items)}`;") and has(page(), "^  return 1;$"), "a step is over its own code, got " .. table.concat(page(), " / "))
+local function colored(text)
+  local buf, groups = api.nvim_win_get_buf(showing("the tour$")), {}
+  for i, l in ipairs(page()) do
+    if l == text then
+      for _, m in ipairs(api.nvim_buf_get_extmarks(buf, api.nvim_create_namespace("ot.tour"), { i - 1, 0 }, { i - 1, -1 }, { details = true })) do
+        groups[#groups + 1] = m[4].hl_group
+      end
+      return groups
+    end
+  end
+  return groups
+end
+check(vim.tbl_contains(colored("  return 1;"), "@string.lua") and not vim.tbl_contains(colored("  return 1;"), "@keyword.return.lua"), "a removed line is colored as its old file has it, inside a string, got " .. table.concat(colored("  return 1;"), " "))
+check(has(page(), "^3 more changed lines here"), "what a step's code leaves out is said")
 local function page_line()
   return api.nvim_buf_get_lines(api.nvim_win_get_buf(showing("the tour$")), api.nvim_win_get_cursor(showing("the tour$"))[1] - 1, api.nvim_win_get_cursor(showing("the tour$"))[1], false)[1]
 end
@@ -456,9 +540,11 @@ check(page_line() == "## 1  The report counts", "n goes to the first step, got "
 press("n")
 check(page_line() == "## 2  sum.ts", "n again goes to the second, got " .. page_line())
 press("n")
-check(page_line() == "## ⚑  One thing, two names", "n after the last step goes to the first flag, got " .. page_line())
+check(page_line() == "## ⚑ Design · One thing, two names", "n after the last step goes to the first finding, got " .. page_line())
 press("n")
-check(page_line() == "## ⚑  One thing, two names", "n on the last flag stays")
+press("n")
+check(page_line() == "## ? Ask alex · Is one call enough?", "n on the last finding stays, got " .. page_line())
+press("p")
 press("p")
 press("p")
 check(page_line() == "## 1  The report counts", "p goes back a step, got " .. page_line())
@@ -475,6 +561,44 @@ end
 check(file and api.nvim_win_get_cursor(file)[1] == 8 and over == "The report counts too.", "enter goes into the step's file at its line, under " .. tostring(over))
 press("\\mn")
 check(showing("the tour$") ~= nil and page_line() == "## 2  sum.ts", "<leader>mn in the code goes back to the tour, at the next step")
+press("\\my")
+check(vim.deep_equal(copied, { "MR !301 Count", "", "what to raise" }), "<leader>my on the tour copies what to raise as ot words it, got " .. vim.inspect(copied))
+-- c on a finding in what to raise goes to its line, its comment copied.
+api.nvim_set_current_win(showing("the tour$"))
+for i, l in ipairs(page()) do
+  if l == "⚑ Design · One thing, two names" then
+    api.nvim_win_set_cursor(showing("the tour$"), { i, 0 })
+    break
+  end
+end
+press("c")
+local at_finding = showing("sum%.ts$")
+check(at_finding and api.nvim_win_get_cursor(at_finding)[1] == 8 and vim.deep_equal(copied, { "could we call both total?" }), "c on a finding goes to its line with its comment copied, got " .. vim.inspect(copied))
+press("\\mn")
+
+-- A comment written on the tour's page lands on the file's line its code
+-- line shows, or on the removed line by its old number.
+local function comment_on(text, body)
+  api.nvim_set_current_win(showing("the tour$"))
+  for i, l in ipairs(page()) do
+    if l == text then
+      api.nvim_win_set_cursor(0, { i, 0 })
+      break
+    end
+  end
+  press("\\mc")
+  local title = api.nvim_buf_get_name(0):find("^ot://box/") and api.nvim_win_get_config(0).title[1][1] or ""
+  api.nvim_buf_set_lines(0, 0, -1, false, { body })
+  vim.cmd.write()
+  vim.wait(2000, function()
+    return has(list_lines(), "draft saved")
+  end, 10)
+  return title
+end
+local said_where = comment_on("  return `total ${total(items)} of ${count(items)}`;", "from the tour")
+check(said_where:find("comment on line 8 ") ~= nil, "<leader>mc on a code line of the tour comments on its line in the file, got " .. said_where)
+said_where = comment_on("  return 1;", "on what went")
+check(said_where:find("comment on removed line 13 ") ~= nil, "and on a removed one, on its old line, got " .. said_where)
 
 check(in_float == 0, "no file loaded in a float, got " .. in_float)
 

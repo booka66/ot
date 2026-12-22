@@ -420,6 +420,81 @@ fn progress(p: &Playing, aim: Option<f64>, right: usize) -> Line<'static> {
     o.line()
 }
 
+/// The pane `ot float` draws: the track across the top, the hills under
+/// it, where the track is, and its keys at the foot.
+pub fn float(f: &mut Frame, p: Option<&Playing>, hills: &Hills) {
+    let area = f.area();
+    let (w, h) = (area.width as usize, area.height as usize);
+    let right = w.saturating_sub(1);
+    let mut y = 0;
+    let Some(p) = p.filter(|p| !p.title.is_empty()) else {
+        let said = match p {
+            None => "  cliamp is not running",
+            Some(_) => "  Nothing is playing. Music: Search in the palette finds something.",
+        };
+        y = h / 2;
+        put(f, area, &mut y, Line::styled(said, fg(DIM)));
+        return;
+    };
+    let footed = h >= 8;
+    put(f, area, &mut y, Line::default());
+    put(f, area, &mut y, float_header(p, right));
+    put(f, area, &mut y, Line::default());
+    let depth = h.saturating_sub(y + 2 + footed as usize * 2);
+    if !hills.quiet() {
+        for l in hills.lines(w, depth) {
+            put(f, area, &mut y, l);
+        }
+    }
+    y = h.saturating_sub(1 + footed as usize * 2);
+    put(f, area, &mut y, progress(p, None, right));
+    if footed {
+        y += 1;
+        let k = keys(&[("space", if p.playing() { " pause  " } else { " play  " }), ("n", " next  "), ("p", " previous  "), ("q", " close")]);
+        let mut spans = vec![Span::raw("  ")];
+        spans.extend(k.spans);
+        put(f, area, &mut y, Line::from(spans));
+    }
+}
+
+/// The title, bold, then its artist, and the player's state at the right.
+fn float_header(p: &Playing, right: usize) -> Line<'static> {
+    let (state, c) = match p {
+        p if p.buffering => ("buffering", AMBER),
+        p if p.playing() => ("playing", GREEN),
+        p if p.state == "paused" => ("paused", AMBER),
+        p => (p.state.as_str(), DIM),
+    };
+    let state = state.to_string();
+    let room = right.saturating_sub(6 + width(&state) + 4);
+    let mut o = Out::default();
+    o.put("  ♪  ", fg(TEAL).bold());
+    let title = clip(&p.title, room);
+    o.put(&title, fg(TEXT).bold());
+    let artist = format!("  ·  {}", p.artist);
+    if !p.artist.is_empty() && !p.title.contains(&p.artist) && width(&title) + width(&artist) <= room {
+        o.put(&artist, fg(DIM));
+    }
+    o.pad_to(right.saturating_sub(width(&state)).max(o.w + 2));
+    o.put(&state, fg(c));
+    o.line()
+}
+
+/// `s` cut to `w` columns, with an ellipsis when it was cut.
+fn clip(s: &str, w: usize) -> String {
+    if width(s) <= w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        if width(&out) + width(ch.encode_utf8(&mut [0; 4])) + 1 > w {
+            break;
+        }
+        out.push(ch);
+    }
+    format!("{}…", out.trim_end())
+}
+
 /// Seconds as m:ss, or h:mm:ss past an hour.
 fn clock(secs: f64) -> String {
     let s = secs.max(0.0) as u64;

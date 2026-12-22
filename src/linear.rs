@@ -1,8 +1,11 @@
 //! Your Linear tickets, read with a personal API key (git config
-//! ot.linearKey): the open ones assigned to you that are in a project, or
-//! in one made since ot.linearSince, with the open tickets that block each,
-//! the newest comment on it, and whether it has an MR.
-//! Read only; the board shows them among your MRs (model::board).
+//! ot.linearKey): those assigned to you that are in a project, or in one
+//! made since ot.linearSince, and are open or closed within CLOSED_FOR, with
+//! the open tickets that block each, the newest comment on it, and whether
+//! it has an MR. A closed one is read so its MRs, open or not yet live, stay
+//! under its project.
+//! Read only; the board shows them among your MRs (model::board). Also,
+//! by id, the tickets of an agent's MRs (ot.agent), which aren't yours.
 use crate::model::Ticket;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -11,23 +14,31 @@ use std::time::Duration;
 /// a page at a time in an order the API doesn't promise, so the newest
 /// of a page is picked here.
 const QUERY: &str = r#"
-query($filter: IssueFilter) {
+query($filter: IssueFilter, $after: String) {
   viewer {
-    assignedIssues(first: 50, filter: $filter) {
-      nodes {
-        identifier title url
-        state { name type }
-        project { name }
-        inverseRelations(first: 10) { nodes { type issue { identifier state { type } } } }
-        comments(first: 50) { nodes { body createdAt } }
-        attachments(first: 10) { nodes { url metadata } }
-      }
+    assignedIssues(first: 50, after: $after, filter: $filter) {
+      pageInfo { hasNextPage endCursor }
+      nodes { ...ticket }
     }
   }
 }"#;
 
+const TICKET: &str = r#"
+fragment ticket on Issue {
+  identifier title url
+  state { name type }
+  project { name url }
+  inverseRelations(first: 10) { nodes { type issue { identifier state { type } } } }
+  comments(first: 50) { nodes { body createdAt } }
+  attachments(first: 10) { nodes { url metadata } }
+}"#;
+
 /// The state types Linear counts as closed.
 const CLOSED: [&str; 3] = ["completed", "canceled", "duplicate"];
+
+/// How long a closed ticket is still read, as an ISO 8601 duration back
+/// from now, which Linear's date filters take.
+const CLOSED_FOR: &str = "-P4W";
 
 pub fn tickets(key: &str, since: Option<jiff::civil::Date>) -> Result<Vec<Ticket>, String> {
     let mut project = json!({ "null": false });
@@ -35,27 +46,67 @@ pub fn tickets(key: &str, since: Option<jiff::civil::Date>) -> Result<Vec<Ticket
         project["createdAt"] = json!({ "gt": since.to_string() });
     }
     let filter = json!({
-        "state": { "type": { "nin": CLOSED } },
         "project": project,
+        "or": [
+            { "state": { "type": { "nin": CLOSED } } },
+            { "completedAt": { "gt": CLOSED_FOR } },
+            { "canceledAt": { "gt": CLOSED_FOR } },
+        ],
     });
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    // You can hold more tickets than one page, so read every page.
+    let mut tickets = Vec::new();
+    let mut after = Value::Null;
+    loop {
+        let answer = ask(key, &format!("{QUERY}{TICKET}"), json!({ "filter": filter, "after": after }))?;
+        tickets.extend(of(&answer));
+        let page = &answer["data"]["viewer"]["assignedIssues"]["pageInfo"];
+        if page["hasNextPage"] != true {
+            return Ok(tickets);
+        }
+        after = page["endCursor"].clone();
+    }
+}
+
+/// The tickets with these ids ("AP-1733"), in one request; an id Linear
+/// doesn't know is left out.
+pub fn by_id(key: &str, ids: &[String]) -> Result<Vec<Ticket>, String> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let asks: String = (0..ids.len()).map(|i| format!("t{i}: issue(id: $id{i}) {{ ...ticket }} ")).collect();
+    let params: Vec<String> = (0..ids.len()).map(|i| format!("$id{i}: String!")).collect();
+    let query = format!("query({}) {{ {asks}}}{TICKET}", params.join(", "));
+    let vars: serde_json::Map<String, Value> = ids.iter().enumerate().map(|(i, id)| (format!("id{i}"), json!(id))).collect();
+    // One unknown id fails the request, but the rest still answer.
+    let answer = ask_lenient(key, &query, Value::Object(vars))?;
+    Ok((0..ids.len()).filter_map(|i| answer["data"].get(format!("t{i}")).filter(|n| !n.is_null()).map(ticket)).collect())
+}
+
+fn client() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
         .build()
-        .into();
-    let answer: Value = agent
+        .into()
+}
+
+/// Linear's answer, or its first error.
+fn ask(key: &str, query: &str, variables: Value) -> Result<Value, String> {
+    let answer = ask_lenient(key, query, variables)?;
+    match answer["errors"].as_array().and_then(|es| es.first()) {
+        Some(e) => Err(format!("Linear: {}", e["message"].as_str().unwrap_or("refused"))),
+        None => Ok(answer),
+    }
+}
+
+/// Linear's answer, errors and all.
+fn ask_lenient(key: &str, query: &str, variables: Value) -> Result<Value, String> {
+    client()
         .post("https://api.linear.app/graphql")
         .header("Authorization", key)
-        .send_json(json!({ "query": QUERY, "variables": { "filter": filter } }))
+        .send_json(json!({ "query": query, "variables": variables }))
         .and_then(|mut r| r.body_mut().read_json())
-        .map_err(|e| format!("Linear: {e}"))?;
-    if let Some(e) = answer["errors"].as_array().and_then(|es| es.first()) {
-        return Err(format!(
-            "Linear: {}",
-            e["message"].as_str().unwrap_or("refused")
-        ));
-    }
-    Ok(of(&answer))
+        .map_err(|e| format!("Linear: {e}"))
 }
 
 /// The tickets an answer names.
@@ -98,7 +149,9 @@ fn ticket(n: &Value) -> Ticket {
         url: s(&n["url"]),
         state: s(&n["state"]["name"]),
         started: n["state"]["type"] == "started",
+        closed: !open(&n["state"]),
         project: s(&n["project"]["name"]),
+        project_url: s(&n["project"]["url"]),
         blocked_by,
         comment,
         commented,

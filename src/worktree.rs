@@ -23,6 +23,12 @@ fn place(repo: &Path, at: &Path) -> Result<(PathBuf, bool), String> {
         .lines()
         .filter_map(|l| l.strip_prefix("worktree "))
         .any(|p| real(Path::new(p)) == real(at));
+    // A folder deleted out from under git (a cache cleanup) stays listed until
+    // pruned: git won't add it again, and it can't be moved.
+    if !at.exists() {
+        git_in(repo, &["worktree", "prune"])?;
+        return Ok((main, false));
+    }
     Ok((main, ours))
 }
 
@@ -58,6 +64,8 @@ pub fn review(repo: &Path, at: &Path, head: &str) -> Result<(), String> {
             .filter(|was| !settled(at, was.trim()));
         if cut_short.is_some() {
             git_in(at, &["checkout", "--quiet", "--force", "--detach", head])?;
+            // A move cut short can leave untracked files, which --force keeps.
+            git_in(at, &["clean", "-fdq"])?;
         } else if !is_at(at, head) {
             let edits = git_in(at, &["status", "--porcelain", "--untracked-files=no"])?;
             if !edits.trim().is_empty() {
@@ -71,8 +79,7 @@ pub fn review(repo: &Path, at: &Path, head: &str) -> Result<(), String> {
         }
         let _ = std::fs::remove_file(&moving);
     }
-    mirror(&main.join("node_modules"), &at.join("node_modules"))
-        .map_err(|e| format!("node_modules: {e}"))
+    resolve_like(&main, at)
 }
 
 /// Claude's checkout at `at`, clean and detached at `head`, made the first
@@ -86,8 +93,36 @@ pub fn settle(repo: &Path, at: &Path, head: &str) -> Result<(), String> {
         git_in(at, &["clean", "-fdq"])?;
         git_in(at, &["switch", "--quiet", "--detach", head])?;
     }
+    resolve_like(&main, at)
+}
+
+/// The checkout at `at` resolving imports as `main` does, plus the packages
+/// it adds and the declarations main generated that git doesn't carry.
+fn resolve_like(main: &Path, at: &Path) -> Result<(), String> {
     mirror(&main.join("node_modules"), &at.join("node_modules"))
-        .map_err(|e| format!("node_modules: {e}"))
+        .map_err(|e| format!("node_modules: {e}"))?;
+    new_workspaces(at).map_err(|e| format!("new packages: {e}"))?;
+    generated_types(main, at).map_err(|e| format!("generated types: {e}"))
+}
+
+/// Links each workspace package `at`'s yarn.lock names that main hasn't installed, such
+/// as one the MR adds; one unresolved import types as any and spreads to its neighbors.
+fn new_workspaces(at: &Path) -> std::io::Result<()> {
+    let lock = std::fs::read_to_string(at.join("yarn.lock")).unwrap_or_default();
+    let packages = lock
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("resolution: \"")?.strip_suffix('"')?.split_once("@workspace:"))
+        .filter(|(_, path)| *path != ".");
+    for (name, path) in packages {
+        let link = at.join("node_modules").join(name);
+        if link.symlink_metadata().is_ok() {
+            continue;
+        }
+        std::fs::create_dir_all(link.parent().unwrap_or(at))?;
+        let up = "../".repeat(name.matches('/').count() + 1);
+        std::os::unix::fs::symlink(format!("{up}{path}"), &link)?;
+    }
+    Ok(())
 }
 
 /// One thing at a time in the review checkout: a move, a push, a look at
@@ -134,7 +169,7 @@ pub enum Commit {
 /// Your change in the review checkout at `at`, made on `was`, committed as
 /// `how` says and pushed to GitLab's `branch` with your hooks, leased on
 /// `was`. A hook that commits fixes of its own and stops the push, as
-/// some lint hooks do, has them folded in and the push goes again. Your
+/// a pre-push lint may, has them folded in and the push goes again. Your
 /// local `branch` follows if it was at `was` too. A line on what went.
 ///
 /// Anything short of that pushes nothing and leaves your change as edits.
@@ -296,8 +331,7 @@ pub fn is_at(at: &Path, head: &str) -> bool {
 /// The checkout is clean at `head`.
 fn settled(at: &Path, head: &str) -> bool {
     is_at(at, head)
-        && git_in(at, &["status", "--porcelain", "--untracked-files=no"])
-            .is_ok_and(|e| e.trim().is_empty())
+        && git_in(at, &["status", "--porcelain"]).is_ok_and(|e| e.trim().is_empty())
 }
 
 /// The file in a mirror that says it is one, and when it was made.
@@ -344,6 +378,48 @@ fn mirror(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     fs::write(new.join(MIRROR_MARK), "")?;
     fs::rename(&new, dst)
+}
+
+/// Main's generated `lib/**/*.d.ts` linked into `at`, file by file, for
+/// each repo package in its node_modules with no `@scope/source` export condition.
+fn generated_types(main: &Path, at: &Path) -> std::io::Result<()> {
+    use std::fs;
+    let Ok(scopes) = fs::read_dir(main.join("node_modules")) else {
+        return Ok(());
+    };
+    let packages = scopes
+        .flatten()
+        .filter(|s| s.file_name().to_string_lossy().starts_with('@'))
+        .filter_map(|s| fs::read_dir(s.path()).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|e| fs::read_link(e.path()).ok()?.strip_prefix("../..").ok().map(Path::to_path_buf));
+    for package in packages {
+        let manifest = fs::read_to_string(at.join(&package).join("package.json")).unwrap_or_default();
+        if manifest.is_empty() || manifest.contains("/source\"") {
+            continue;
+        }
+        link_declarations(&main.join(&package).join("lib"), &at.join(&package).join("lib"))?;
+    }
+    Ok(())
+}
+
+/// Every `.d.ts` under `from` linked at the same place under `to`, where
+/// `to` has nothing. Only the files: git ignores them, not the folders.
+fn link_declarations(from: &Path, to: &Path) -> std::io::Result<()> {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return Ok(());
+    };
+    for e in entries.flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type()?.is_dir() {
+            link_declarations(&src, &dst)?;
+        } else if e.file_name().to_string_lossy().ends_with(".d.ts") && dst.symlink_metadata().is_err() {
+            std::fs::create_dir_all(to)?;
+            std::os::unix::fs::symlink(&src, &dst)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -398,13 +474,19 @@ mod tests {
         // The same changes left by a move cut short are that move's: the
         // next one goes through.
         std::fs::write(moving_file(&at), &heads[1]).unwrap();
+        std::fs::write(at.join("left"), "behind\n").unwrap();
         review(&repo, &at, &heads[0]).unwrap();
-        assert!(!at.join("f").exists() && !moving_file(&at).exists());
+        assert!(!at.join("f").exists() && !at.join("left").exists() && !moving_file(&at).exists());
         // A mark from a move that finished after ot went away is just cleared.
         std::fs::write(moving_file(&at), &heads[0]).unwrap();
         review(&repo, &at, &heads[1]).unwrap();
         assert_eq!(std::fs::read_to_string(at.join("f")).unwrap(), "a\n");
         assert!(!moving_file(&at).exists());
+        // One that reached its head but left files behind is cut short.
+        std::fs::write(moving_file(&at), &heads[1]).unwrap();
+        std::fs::write(at.join("left"), "behind\n").unwrap();
+        review(&repo, &at, &heads[1]).unwrap();
+        assert!(!at.join("left").exists() && !moving_file(&at).exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -458,7 +540,7 @@ mod tests {
     #[test]
     fn a_hook_that_commits_its_fixes_and_stops_the_push_has_them_folded_in() {
         let (d, repo, at) = gitlab("hook");
-        // As some pre-push lint hooks do: fix, commit the fix, refuse.
+        // As a pre-push lint may: fix, commit the fix, refuse.
         let hook = repo.join(".git/hooks/pre-push");
         std::fs::write(&hook, "#!/bin/sh\ngrep -q fixed f && exit 0\necho fixed >> f && git commit -qam 'Apply lint fixes'\necho 'Run git push again' >&2\nexit 1\n").unwrap();
         sh(&repo, "chmod +x .git/hooks/pre-push");
@@ -597,6 +679,43 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
         mirror(&src, &own).unwrap();
         assert!(!own.join(MIRROR_MARK).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn generated_types_come_from_main_and_leave_the_checkout_clean() {
+        let d = scratch("generated");
+        let repo = d.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(&repo, "git init -q -b main && printf '**/lib/**/*.d.ts\\nnode_modules\\n' > .gitignore && mkdir -p api src-pkg/lib node_modules/@acme && echo '{}' > api/package.json && echo '{\"exports\":{\"@acme/source\":1}}' > src-pkg/package.json && ln -s ../../api node_modules/@acme/api && ln -s ../../src-pkg node_modules/@acme/src-pkg && git add -A && git -c user.name=t -c user.email=t@t commit -q -m one");
+        sh(&repo, "mkdir -p api/lib/v2 && touch api/lib/v2/openapi.d.ts src-pkg/lib/index.d.ts");
+        let at = d.join("review");
+        review(&repo, &at, &sh(&repo, "git rev-parse HEAD")).unwrap();
+        assert!(at.join("api/lib/v2/openapi.d.ts").exists(), "a package with no source gets main's types");
+        assert!(!at.join("src-pkg/lib").exists(), "a source package builds its own");
+        assert!(change(&at).is_none(), "the links are no change of yours");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_checkout_deleted_out_from_under_git_is_made_again() {
+        let (d, repo, at) = gitlab("deleted");
+        std::fs::remove_dir_all(&at).unwrap();
+        review(&repo, &at, &sh(&repo, "git rev-parse HEAD")).unwrap();
+        assert_eq!(std::fs::read_to_string(at.join("f")).unwrap(), "a\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_package_the_mr_adds_resolves_before_main_installs_it() {
+        let d = scratch("new-package");
+        let repo = d.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(&repo, "git init -q -b main && echo node_modules > .gitignore && mkdir -p node_modules/@acme offers && printf 'resolution: \"@acme/offers@workspace:offers\"\\nresolution: \"root@workspace:.\"\\n' > yarn.lock && echo '{}' > offers/package.json && git add -A && git -c user.name=t -c user.email=t@t commit -q -m one");
+        let at = d.join("review");
+        review(&repo, &at, &sh(&repo, "git rev-parse HEAD")).unwrap();
+        assert!(at.join("node_modules/@acme/offers/package.json").exists(), "linked to the checkout's own copy");
+        assert!(change(&at).is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

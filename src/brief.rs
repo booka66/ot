@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn an_agent_that_stopped_is_read_once_for_the_turn_it_stopped_on() {
         let (snap, tickets, mut sessions) = fixture::swarm();
-        let b = board(&snap, &fixture::rules(), &HashMap::new(), &sessions, &[], &tickets, fixture::NOW);
+        let b = board(&snap, &fixture::rules(), &HashMap::new(), &sessions, &[], &tickets, &[], fixture::NOW, &crate::model::Seen::default());
         let mut briefs = Briefs::default();
         let due = briefs.due(&b, &sessions);
         let names: Vec<&str> = due.iter().map(|(w, _)| w.name.as_str()).collect();
@@ -132,7 +132,7 @@ mod tests {
         // ap-4 is told more, and stops again.
         let a = sessions[0].turns[1].agent.as_mut().unwrap();
         a.turns.push(Turn { who: Who::Claude, text: "Done.".into(), at: fixture::NOW - 60, times: 1, agent: None });
-        let b = board(&snap, &fixture::rules(), &HashMap::new(), &sessions, &[], &tickets, fixture::NOW);
+        let b = board(&snap, &fixture::rules(), &HashMap::new(), &sessions, &[], &tickets, &[], fixture::NOW, &crate::model::Seen::default());
         assert_eq!(briefs.due(&b, &sessions).len(), 1, "its new turn is read");
     }
 }

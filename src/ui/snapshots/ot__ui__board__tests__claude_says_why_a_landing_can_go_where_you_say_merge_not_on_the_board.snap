@@ -6,28 +6,28 @@ expression: "frame_of((snap, vec![], vec![]), &landing, 100, 30, |_, v|\n{\n    
 
    main
     │
-    ├─ ● parser-cleanup                                                      rebase it         !101
-    │  └─ ● parser-errors                                                    rebasing…         !102
-    │     └─ · parser-ab                                                     draft             !103
-    ├─ ● c╭──────────────────────────────────────────────────────────────────────────────╮e    !104
-  ▌ ├─ ● r│ Claude: It only reads the column !104 adds once it is there.                 │     !105
-    ├─ ● a│                                                                              │ads  !106
-    ├─ ◐ w│ merge !105 into main?                                                        │     !107
-    ├─ ○ q│                                                                              │     !108
-    ├─ ◐ l│ y yes  n no                                                                  │     !109
-    │     ╰──────────────────────────────────────────────────────────────────────────────╯
-    ├─ ● alex/route-table                                                    review it         !201
-    ├─ ✓ kim/flag-cleanup                                                    you approved      !202
-    │  └─ ● kim/flag-cleanup-two                                             review it         !203
+    ├─ ● Split the parser's error paths from its happy path so           !101  rebase it
+    │  │ each reads alone
+    │  └─ ● Parser errors                                                !102  rebasing…
+    │     ╭──────────────────────────────────────────────────────────────────────────────╮
+    ├─ ● C│ Claude: It only reads the column !104 adds once it is there.                 │oke
+  ▌ ├─ ● R│                                                                              │
+    ├─ ● A│ merge !105 into main?                                                        │reads
+    │    o│                                                                              │
+    ├─ ◐ W│ y yes  n no                                                                  │
+    ├─ ○ Q╰──────────────────────────────────────────────────────────────────────────────╯
+    ├─ ◐ Lands itself                                                    !109  merges itself
     │
-    └─ ◆ sam/scratch                                                         you are here
-
-    ▸ 3 not sent
-
-
+    │  review
+    ├─ ● Route table                                                     !201  review it
+    ├─ ✓ Flag cleanup                                                    !202  you approved
+    │  └─ ● Flag cleanup two                                             !203  review it
+    │
+    └─ ◆ sam/scratch                                                           you are here
 
  ──────────────────────────────────────────────────────────────────────────────────────────────────
-  Change 105                                                                                   !105
-  landing !104, !105: enter merges this one, once you say y; L stops it
+  Retry budget                                                                                 !105
+  landing !104, !105: enter merges this one, once you say y; ␣ml stops it
   ● merge it  ·  pipeline passed  ·  approved by kim  ·  +12 −3 in 2 files
+
  ──────────────────────────────────────────────────────────────────────────────────────────────────

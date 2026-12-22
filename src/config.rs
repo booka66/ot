@@ -12,6 +12,10 @@
 //!   git config ot.linearKey lin_api_…      a Linear personal API key: your tickets show
 //!                                          among your MRs, by project
 //!   git config ot.linearSince 2026-11-01   only tickets in projects made since then
+//!   git config --add ot.agent bot-user     an agent that works tickets for you: its
+//!                                          MRs get a section of their own, with their tickets
+//!   git config --add ot.alsoProject group/other   that project's MRs show too, under
+//!                                          its name, to read and open; repeat for more
 use crate::model::Rules;
 use std::process::{Command, Stdio};
 
@@ -23,6 +27,8 @@ pub struct Config {
     pub slack_token: Option<String>,
     pub linear_key: Option<String>,
     pub linear_since: Option<jiff::civil::Date>,
+    /// Other GitLab projects whose MRs the board shows, by full path.
+    pub elsewhere: Vec<String>,
 }
 
 pub fn load() -> Result<Config, String> {
@@ -41,6 +47,7 @@ fn parse(config: &str) -> Result<Config, String> {
     let mut slack_token = None;
     let mut linear_key = None;
     let mut linear_since = None;
+    let mut elsewhere = vec![];
     for line in config.lines() {
         let (key, value) = line.split_once(' ').unwrap_or((line, ""));
         // git lowercases section and key names, so ot.staleJob reads as ot.stalejob.
@@ -48,9 +55,12 @@ fn parse(config: &str) -> Result<Config, String> {
             "remote.origin.url" => origin = Some(value.to_string()),
             "ot.prefix" => rules.prefixes.push(value.to_string()),
             "ot.stalejob" => rules.stale_job = Some(value.to_string()),
+            "ot.approvaljob" => rules.approval_job = Some(value.to_string()),
             "ot.deployjob" => rules.deploy_job = Some(value.to_string()),
             "ot.slacktoken" => slack_token = Some(value.to_string()),
             "ot.linearkey" => linear_key = Some(value.to_string()),
+            "ot.alsoproject" => elsewhere.push(value.to_string()),
+            "ot.agent" => rules.agents.push(value.to_string()),
             "ot.linearsince" => {
                 linear_since = Some(
                     value
@@ -78,6 +88,7 @@ fn parse(config: &str) -> Result<Config, String> {
         slack_token,
         linear_key,
         linear_since,
+        elsewhere,
     })
 }
 
@@ -115,15 +126,18 @@ mod tests {
 
     #[test]
     fn settings_come_from_git_config() {
-        let c = parse("remote.origin.url git@git.example:team/app.git\not.prefix sam/\not.prefix old/\not.stalejob stale-check\not.staledays 4\not.deployjob deploy-prod\n").unwrap();
+        let c = parse("remote.origin.url git@git.example:team/app.git\not.prefix sam/\not.prefix old/\not.stalejob stale-check\not.staledays 4\not.approvaljob approval-check\not.deployjob deploy-prod\not.agent bot\n").unwrap();
         assert_eq!(c.project, "team/app");
+        assert_eq!(parse("remote.origin.url git@git.example:team/app.git\not.alsoproject team/data\n").unwrap().elsewhere, ["team/data"]);
         assert_eq!(
             c.rules,
             Rules {
                 prefixes: vec!["sam/".into(), "old/".into()],
                 stale_job: Some("stale-check".into()),
                 stale_days: Some(4),
+                approval_job: Some("approval-check".into()),
                 deploy_job: Some("deploy-prod".into()),
+                agents: vec!["bot".into()],
             }
         );
         assert!(parse("ot.prefix sam/\n").is_err());

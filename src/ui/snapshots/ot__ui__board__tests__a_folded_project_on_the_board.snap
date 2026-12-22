@@ -1,0 +1,48 @@
+---
+source: src/ui/board.rs
+expression: "frame_of(fixture::swarm(), &HashMap::new(), 110, 44, |b, v|\n{ v.at = Some(Pick::Mr(302)); v.fold(b); })"
+---
+ ot  team/app                                                                                     as of 13:44
+
+   main
+    │
+    ├─ ● Split the parser's error paths from its happy path so each reads          !101  rebase it
+    │  │ alone
+    │  └─ ● Parser errors                                                          !102  rebasing…
+    │     └─ · Parser ab                                                           !103  draft
+    ├─ ● Cache keys                                                                !104  pipeline broke
+    ├─ ● Retry budget                                                              !105  merge it
+    ├─ ● A branch name long enough that it has to wrap under its own column        !106  answer 3 threads
+    ├─ ◐ Warm cache                                                                !107  running
+    ├─ ○ Quiet but sent                                                            !108  in review
+    ├─ ◐ Lands itself                                                              !109  merges itself
+    │
+  ▌ │  ▸ Parser migration · 5
+    │
+    │  review
+    ├─ ● Route table                                                               !201  review it
+    ├─ ✓ Flag cleanup                                                              !202  you approved
+    │  └─ ● Flag cleanup two                                                       !203  review it
+    │
+    └─ ◆ sam/scratch                                                                     you are here
+
+   claude
+    ○ Parser migration agents  Run the tests                                         2m  idle
+
+    ▸ 3 not sent
+
+
+
+
+
+
+
+
+
+ ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Parser migration
+  Load the grammar from one file  ·  Recover from errors in the parser  ·  Parser lookup tables
+  Alert on parser slowdowns  ·  Line numbers in parse errors
+
+ ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  z unfold  ␣ menu                                                                                     ? keys

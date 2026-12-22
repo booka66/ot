@@ -3,7 +3,7 @@
 //! at the end, where the newest is, and stays there as it goes on until
 //! you scroll.
 use super::{fg, put, width, wrap, Out, DIM, FAINT, PINK, TEAL, TEXT};
-use crate::claude::{Session, State, Turn, Who};
+use crate::claude::{Session, Turn, Who};
 use crate::keys::Place;
 use crate::model::ago;
 use ratatui::text::Line;
@@ -71,11 +71,7 @@ impl<'a> Transcript<'a> {
     /// The agent of `s` named `name`, the last it started by that name.
     pub fn agent(s: &'a Session, name: &'a str, now: i64) -> Option<Transcript<'a>> {
         let a = s.agent(name)?;
-        let state = match (s.state, a.waiting) {
-            (State::Gone, _) => "done",
-            (_, true) => "waiting",
-            _ => "working",
-        };
+        let state = if a.waiting { "waiting" } else { "working" };
         let at = a.turns.last().map_or(s.at, |t| t.at);
         Some(Transcript {
             title: format!("{name}, an agent of {}", s.title),

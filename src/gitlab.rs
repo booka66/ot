@@ -8,10 +8,15 @@ use crate::review::{Draft, Note, Talk, Thread};
 use crate::write::{self, Call, Method, Write, Writer};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// The title of the private snippet that holds your MR groups.
+const GROUPS: &str = "ot groups";
+const GROUPS_FILE: &str = "groups.json";
 
 /// The client, made the first time a thread needs it and then shared:
 /// finding the token runs glab, which is worth doing once.
@@ -46,7 +51,12 @@ pub struct GitLab {
     host: String,
     /// One cell for every clone, so a token renewed by one thread serves all.
     token: Arc<Mutex<String>>,
+    /// When each MR's recheck was last asked for, and at which head.
+    rechecked: Arc<Mutex<BTreeMap<u64, (String, Instant)>>>,
 }
+
+/// How long a recheck asked for stands before a refresh asks again at the same head.
+const RECHECK_AGAIN: Duration = Duration::from_secs(300);
 
 /// GITLAB_TOKEN, else the token glab keeps for the host.
 fn token(host: &str) -> Result<String, String> {
@@ -80,6 +90,7 @@ impl GitLab {
             agent,
             host: host.to_string(),
             token: Arc::new(Mutex::new(token(host)?)),
+            rechecked: Arc::default(),
         })
     }
 
@@ -200,7 +211,7 @@ impl GitLab {
         }
         // GitLab looks again at an MR whose head or target moved only when
         // asked, as opening its page does; the next board reads its answer.
-        for mr in mrs.iter().filter(|m| m.rechecking) {
+        for mr in mrs.iter().filter(|m| m.rechecking && self.recheck_due(m)) {
             let path = format!("{}?with_merge_status_recheck=true", write::mr_path(project, mr.iid));
             let _ = self.rest(Method::Get, &path, &json!({}));
         }
@@ -215,14 +226,27 @@ impl GitLab {
             as_of,
             mrs,
             here: String::new(),
+            groups: BTreeMap::new(),
+            elsewhere: BTreeMap::new(),
         })
+    }
+
+    /// Whether to ask GitLab to recheck `mr` now, noting it if so: once a
+    /// head, and again after RECHECK_AGAIN, as each ask is a merge check.
+    fn recheck_due(&self, mr: &Mr) -> bool {
+        let mut asked = self.rechecked.lock().unwrap_or_else(|e| e.into_inner());
+        let due = asked.get(&mr.iid).is_none_or(|(head, at)| *head != mr.head || at.elapsed() >= RECHECK_AGAIN);
+        if due {
+            asked.insert(mr.iid, (mr.head.clone(), Instant::now()));
+        }
+        due
     }
 
     /// Your newest MRs merged into `main`, as merged (Reach::Merged). One
     /// merged into a stack's branch isn't listed: it goes out with that
     /// branch's MR. Unsized until `size`.
     pub fn merged(&self, project: &str, main: &str) -> Result<Vec<Mr>, String> {
-        let d: MergedData = self.graphql(&format!("{MERGED}{FRAGMENTS}"), json!({ "path": project }))?;
+        let d: MergedData = self.graphql(&format!("{MERGED}{LANDED}"), json!({ "path": project }))?;
         Ok(d.current_user
             .merged
             .nodes
@@ -235,46 +259,52 @@ impl GitLab {
             .collect())
     }
 
-    /// Fills in each MR's size (adds, dels, files). A diff's size is fixed
-    /// by its base and head, so one in `known` with both the same lends its
-    /// size, and only the rest are asked for: GitLab takes seconds to size
-    /// a whole board. No files means never sized, so it is asked again.
-    pub fn size(&self, project: &str, mrs: &mut [Mr], known: &[Mr]) -> Result<(), String> {
-        let mut ask = vec![];
-        for mr in mrs.iter_mut() {
-            match known.iter().find(|k| k.files > 0 && k.head == mr.head && k.base == mr.base) {
-                Some(k) => (mr.adds, mr.dels, mr.files) = (k.adds, k.dels, k.files),
-                None => ask.push(mr.iid.to_string()),
+    /// Sizes each MR with no files yet. GitLab works out a diff's size when asked,
+    /// about 0.1s an MR, so the asks go SIZE_BATCH to a request, all at once.
+    pub fn size(&self, project: &str, mrs: &mut [Mr]) -> Result<(), String> {
+        let ask: Vec<String> = mrs.iter().filter(|m| m.files == 0).map(|m| m.iid.to_string()).collect();
+        let answers: Vec<Result<SizeData, String>> = std::thread::scope(|s| {
+            let asking: Vec<_> = ask
+                .chunks(SIZE_BATCH)
+                .map(|iids| s.spawn(move || self.graphql::<SizeData>(SIZES, json!({ "id": project, "iids": iids }))))
+                .collect();
+            asking.into_iter().map(|a| a.join().unwrap()).collect()
+        });
+        for d in answers {
+            for s in d?.project.map(|p| p.merge_requests.nodes).unwrap_or_default() {
+                let (Some(stats), Some(mr)) = (s.diff_stats_summary, mrs.iter_mut().find(|m| s.iid.parse() == Ok(m.iid))) else {
+                    continue;
+                };
+                (mr.adds, mr.dels, mr.files) = (stats.additions, stats.deletions, stats.files);
             }
-        }
-        if ask.is_empty() {
-            return Ok(());
-        }
-        let d: SizeData = self.graphql(SIZES, json!({ "id": project, "iids": ask }))?;
-        for s in d.project.map(|p| p.merge_requests.nodes).unwrap_or_default() {
-            let (Some(stats), Some(mr)) = (s.diff_stats_summary, mrs.iter_mut().find(|m| s.iid.parse() == Ok(m.iid))) else {
-                continue;
-            };
-            (mr.adds, mr.dels, mr.files) = (stats.additions, stats.deletions, stats.files);
         }
         Ok(())
     }
 
     /// What production runs, and what is on its way there: the newest
     /// successful deployment of `job` to the production environment
-    /// (migrations deploy there too, hence the job), and the commits of
-    /// `main` whose `job` runs or waits on the deploy lock.
+    /// (migrations deploy there too, hence the job), and the commits of the
+    /// branch it came from whose `job` runs or waits on the deploy lock.
+    /// That branch is `main` but in a code freeze, when it is the release
+    /// branch, so it takes a second request.
     pub fn production(&self, project: &str, main: &str, job: &str) -> Result<Production, String> {
-        let d: ProductionData =
-            self.graphql(PRODUCTION, json!({ "id": project, "main": main, "job": job }))?;
-        let p = d.project.ok_or("no such project")?;
-        let live = p
+        let d: DeployedData = self.graphql(DEPLOYED, json!({ "id": project }))?;
+        let newest = d
+            .project
+            .ok_or("no such project")?
             .environment
             .into_iter()
             .flat_map(|e| e.deployments.nodes)
-            .find(|d| d.job.as_ref().is_some_and(|j| j.name == job))
-            .and_then(|d| d.sha);
-        let deploying = p
+            .find(|d| d.job.as_ref().is_some_and(|j| j.name == job));
+        let (live, branch) = match newest {
+            Some(d) => (d.sha, d.branch.unwrap_or_else(|| main.to_string())),
+            None => (None, main.to_string()),
+        };
+        let d: DeployingData =
+            self.graphql(DEPLOYING, json!({ "id": project, "branch": branch, "job": job }))?;
+        let deploying = d
+            .project
+            .ok_or("no such project")?
             .pipelines
             .nodes
             .into_iter()
@@ -285,7 +315,7 @@ impl GitLab {
             })
             .filter_map(|p| p.sha)
             .collect();
-        Ok(Production { live, deploying })
+        Ok(Production { branch, live, deploying })
     }
 
     /// A file uploaded to the project, by the path a body links it at
@@ -303,10 +333,52 @@ impl GitLab {
         Ok(bytes)
     }
 
+    /// An MR's diff versions, newest first: GitLab keeps one a push.
+    pub fn versions(&self, project: &str, iid: u64) -> Result<Vec<DiffVersion>, String> {
+        let v = self.rest(Method::Get, &format!("{}/versions", write::mr_path(project, iid)), &json!({}))?;
+        serde_json::from_value(v).map_err(|e| format!("GitLab's diff versions: {e}"))
+    }
+
     /// What the MR's author wrote of it, alone.
     pub fn description(&self, project: &str, iid: u64) -> Result<String, String> {
         let mr = self.rest(Method::Get, &write::mr_path(project, iid), &json!({}))?;
         Ok(mr["description"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Your MR groups: the group each iid is filed in, from your private
+    /// snippet titled GROUPS, a JSON object of group name to iids,
+    /// which a script can write too. No such snippet is no groups.
+    pub fn groups(&self) -> Result<BTreeMap<u64, String>, String> {
+        let mine = self.rest(Method::Get, "/snippets?per_page=100", &json!({}))?;
+        let Some(id) = mine.as_array().into_iter().flatten().find(|s| s["title"] == GROUPS).and_then(|s| s["id"].as_u64()) else {
+            return Ok(BTreeMap::new());
+        };
+        let file: BTreeMap<String, Vec<u64>> = serde_json::from_value(self.rest(Method::Get, &format!("/snippets/{id}/raw"), &json!({}))?)
+            .map_err(|e| format!("snippet {GROUPS} isn't group name to iids: {e}"))?;
+        Ok(file.into_iter().flat_map(|(g, iids)| iids.into_iter().map(move |i| (i, g.clone()))).collect())
+    }
+
+    /// Files `iids` in `group` (None takes them out) in one write.
+    pub fn file(&self, iids: &[u64], group: Option<&str>) -> Result<(), String> {
+        let mine = self.rest(Method::Get, "/snippets?per_page=100", &json!({}))?;
+        let id = mine.as_array().into_iter().flatten().find(|s| s["title"] == GROUPS).and_then(|s| s["id"].as_u64());
+        let mut file: BTreeMap<String, Vec<u64>> = match id {
+            Some(id) => serde_json::from_value(self.rest(Method::Get, &format!("/snippets/{id}/raw"), &json!({}))?)
+                .map_err(|e| format!("snippet {GROUPS} isn't group name to iids: {e}"))?,
+            None => BTreeMap::new(),
+        };
+        file.values_mut().for_each(|v| v.retain(|i| !iids.contains(i)));
+        if let Some(g) = group {
+            file.entry(g.to_string()).or_default().extend(iids);
+        }
+        file.retain(|_, v| !v.is_empty());
+        file.values_mut().for_each(|v| v.sort_unstable());
+        let content = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())? + "\n";
+        match id {
+            Some(id) => self.rest(Method::Put, &format!("/snippets/{id}"), &json!({"files": [{"action": "update", "file_path": GROUPS_FILE, "content": content}]})),
+            None => self.rest(Method::Post, "/snippets", &json!({"title": GROUPS, "visibility": "private", "files": [{"file_path": GROUPS_FILE, "content": content}]})),
+        }
+        .map(|_| ())
     }
 
     /// Who is in the project, by username: its people, not the bots its
@@ -372,6 +444,17 @@ impl GitLab {
             }
         }
         Ok((description, all))
+    }
+
+    /// How many of the MR's open threads had their last word from `me`:
+    /// a note you left, or one you answered, that waits on someone else.
+    pub fn threads_waiting(&self, project: &str, iid: u64, me: &str) -> Result<u32, String> {
+        let (_, discussions) = self.discussions(project, iid)?;
+        let waiting = discussions.iter().filter(|d| {
+            let last = d.notes.nodes.iter().rev().find(|n| !n.system);
+            d.resolvable && !d.resolved && last.is_some_and(|n| n.author.username == me)
+        });
+        Ok(waiting.count() as u32)
     }
 
     /// Your drafts on the MR, not sent yet.
@@ -587,32 +670,59 @@ const ASSIGNED: &str = "query($path: String!) { currentUser {
 const MERGED: &str = "query($path: String!) { currentUser {
     merged: authoredMergeRequests(state: merged, first: 20, projectPath: $path, sort: MERGED_AT_DESC) { nodes { ...mr mergeCommitSha } } } }";
 
+const SIZE_BATCH: usize = 8;
+
 /// Not in the mr fragment: in the same list as detailedMergeStatus,
-/// diffStatsSummary turns a clean stacked MR's status to CONFLICT (seen
-/// on two stacked MRs at once).
+/// diffStatsSummary turns a clean stacked MR's status to CONFLICT (seen on
+/// two stacked MRs at once).
 const SIZES: &str = "query($id: ID!, $iids: [String!]) { project(fullPath: $id) {
   mergeRequests(iids: $iids, first: 100) { nodes { iid diffStatsSummary { additions deletions fileCount } } } } }";
 
-const FRAGMENTS: &str = "
-fragment mr on MergeRequest { iid title draft webUrl author { username } sourceBranch targetBranch detailedMergeStatus mergeError autoMergeEnabled conflicts updatedAt
+/// The mr fragment's fields, less whether it can merge.
+macro_rules! mr_fields {
+    () => {
+        "iid title draft webUrl author { username } sourceBranch targetBranch updatedAt createdAt
   resolvableDiscussionsCount resolvedDiscussionsCount approved diffRefs { headSha baseSha startSha }
-  approvedBy { nodes { username } } reviewers { nodes { username } }
-  headPipeline { id status jobs(statuses: [FAILED], retried: false, first: 50) { nodes { name allowFailure } } } }";
+  approvedBy { nodes { username name bot } } reviewers { nodes { username name bot } }
+  headPipeline { id status jobs(statuses: [FAILED], retried: false, first: 50) { nodes { name allowFailure } } }"
+    };
+}
+
+const FRAGMENTS: &str = concat!(
+    "\nfragment mr on MergeRequest { ",
+    mr_fields!(),
+    " detailedMergeStatus mergeError autoMergeEnabled conflicts }"
+);
+
+/// MERGED's mr fragment: a merged MR can't merge, and asking costs a merge check each
+/// (conflicts on 20 merged MRs ran 60s, then a 500).
+const LANDED: &str = concat!("\nfragment mr on MergeRequest { ", mr_fields!(), " }");
+
+const DEPLOYED: &str = "query($id: ID!) { project(fullPath: $id) {
+  environment(name: \"production\") { deployments(statuses: [SUCCESS], orderBy: {finishedAt: DESC}, first: 20) { nodes { sha ref job { name } } } } } }";
 
 // GitLab allows one deployments list per request, so what is running
-// comes from main's pipelines, as each one's deploy job.
-const PRODUCTION: &str = "query($id: ID!, $main: String!, $job: String!) { project(fullPath: $id) {
-  environment(name: \"production\") { deployments(statuses: [SUCCESS], orderBy: {finishedAt: DESC}, first: 20) { nodes { sha job { name } } } }
-  pipelines(ref: $main, first: 20) { nodes { sha job(name: $job) { status } } } } }";
+// comes from the deploy branch's pipelines, as each one's deploy job.
+const DEPLOYING: &str = "query($id: ID!, $branch: String!, $job: String!) { project(fullPath: $id) {
+  pipelines(ref: $branch, first: 20) { nodes { sha job(name: $job) { status } } } } }";
 
 #[derive(Deserialize)]
-struct ProductionData {
-    project: Option<ProductionProject>,
+struct DeployedData {
+    project: Option<DeployedProject>,
 }
 
 #[derive(Deserialize)]
-struct ProductionProject {
+struct DeployedProject {
     environment: Option<Environment>,
+}
+
+#[derive(Deserialize)]
+struct DeployingData {
+    project: Option<DeployingProject>,
+}
+
+#[derive(Deserialize)]
+struct DeployingProject {
     pipelines: Nodes<MainPipeline>,
 }
 
@@ -624,6 +734,8 @@ struct Environment {
 #[derive(Deserialize)]
 struct Deployment {
     sha: Option<String>,
+    #[serde(rename = "ref")]
+    branch: Option<String>,
     job: Option<JobName>,
 }
 
@@ -730,6 +842,12 @@ struct Nodes<T> {
 #[derive(Deserialize)]
 struct Name {
     username: String,
+    /// Asked for where a bot can be one, approving or asked to review: its
+    /// username is a token's.
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    bot: bool,
 }
 
 #[derive(Deserialize)]
@@ -742,11 +860,15 @@ struct Node {
     author: Name,
     source_branch: String,
     target_branch: String,
+    // The four below are left out of LANDED.
     detailed_merge_status: Option<String>,
     merge_error: Option<String>,
+    #[serde(default)]
     auto_merge_enabled: bool,
+    #[serde(default)]
     conflicts: bool,
     updated_at: String,
+    created_at: String,
     resolvable_discussions_count: Option<u32>,
     resolved_discussions_count: Option<u32>,
     approved: bool,
@@ -755,6 +877,18 @@ struct Node {
     approved_by: Option<Nodes<Name>>,
     reviewers: Option<Nodes<Name>>,
     head_pipeline: Option<Pipeline>,
+}
+
+/// One push's diff of an MR: from `base` to `head`, with `start` the
+/// target's tip GitLab measured it against.
+#[derive(Deserialize)]
+pub struct DiffVersion {
+    #[serde(rename = "base_commit_sha")]
+    pub base: String,
+    #[serde(rename = "start_commit_sha")]
+    pub start: String,
+    #[serde(rename = "head_commit_sha")]
+    pub head: String,
 }
 
 #[derive(Deserialize)]
@@ -791,7 +925,8 @@ impl Node {
     /// Sized 0 until `GitLab::size`.
     fn into_mr(self) -> Mr {
         let names = |n: Option<Nodes<Name>>| {
-            n.map(|n| n.nodes.into_iter().map(|u| u.username).collect())
+            // A bot goes by its name ("Review Bot"), not its token's username.
+            n.map(|n| n.nodes.into_iter().map(|u| if u.bot { u.name } else { u.username }).collect())
                 .unwrap_or_default()
         };
         let refs = self.diff_refs.unwrap_or(DiffRefs {
@@ -846,10 +981,13 @@ impl Node {
                 .parse::<jiff::Timestamp>()
                 .map(|t| t.as_second())
                 .unwrap_or(0),
+            created: self.created_at.parse::<jiff::Timestamp>().map(|t| t.as_second()).unwrap_or(0),
             open_threads: self
                 .resolvable_discussions_count
                 .unwrap_or(0)
                 .saturating_sub(self.resolved_discussions_count.unwrap_or(0)),
+            // Read for yours after, from their threads (main's snapshot).
+            threads_waiting: 0,
             approved: self.approved,
             approved_by: names(self.approved_by),
             reviewers: names(self.reviewers),
@@ -866,6 +1004,7 @@ impl Node {
             reach: None,
             merge_commit: self.merge_commit_sha.unwrap_or_default(),
             carries: None,
+            tour: None,
         }
     }
 }

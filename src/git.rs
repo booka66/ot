@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// One git command's text output.
 fn git(args: &[&str], stdin: &str) -> Result<String, String> {
@@ -160,7 +161,9 @@ pub fn split_ages(pairs: &[(&str, &str)]) -> Vec<Option<i64>> {
     if want.is_empty() {
         return vec![None; pairs.len()];
     }
-    let mut args = vec!["show", "-s", "--format=%H %ct"];
+    // log, not show: show readies a diff for each commit even with -s, a
+    // second for ~50 commits here; log --no-walk reads only the commits.
+    let mut args = vec!["log", "--no-walk=unsorted", "--format=%H %ct"];
     args.extend(&want);
     let times: HashMap<String, i64> = git(&args, "")
         .unwrap_or_default()
@@ -180,17 +183,26 @@ pub fn split_ages(pairs: &[(&str, &str)]) -> Vec<Option<i64>> {
 }
 
 /// How far each merged commit has got: live once production's commit has
-/// it, deploying while a running deploy's does, else merged. `main` is
-/// fetched first when any of them isn't here, as a new deploy's isn't.
-pub fn reach(repo: &std::path::Path, prod: &crate::model::Production, main: &str, commits: &[&str]) -> Vec<crate::model::Reach> {
+/// it, deploying while a running deploy's does, else merged. `main` and
+/// the branch production deploys from are fetched first when any of them
+/// isn't here, as a new deploy's isn't, and a fetch that fails or gives no
+/// answer is the error.
+pub fn reach(repo: &std::path::Path, prod: &crate::model::Production, main: &str, commits: &[&str]) -> Result<Vec<crate::model::Reach>, String> {
     use crate::model::Reach;
     let ask: String = prod.live.iter().chain(&prod.deploying).map(String::as_str).chain(commits.iter().copied()).map(|s| format!("{s}\n")).collect();
     let here = git_env(repo, &["cat-file", "--batch-check=%(objecttype)"], &ask, &[]);
     if !here.is_ok_and(|out| out.lines().all(|l| l == "commit")) {
-        let _ = git_in(repo, &["fetch", "--quiet", "--no-tags", "origin", main]);
+        // Without the commits every one would read as merged, so a fetch
+        // that fails says so instead. In a code freeze production runs a
+        // release branch's commits, which main never gets.
+        let mut fetch = vec!["fetch", "--quiet", "--no-tags", "origin", main];
+        if !prod.branch.is_empty() && prod.branch != main {
+            fetch.push(&prod.branch);
+        }
+        git_within(repo, &fetch)?;
     }
     let has = |tip: &str, c: &str| git_in(repo, &["merge-base", "--is-ancestor", c, tip]).is_ok();
-    commits
+    Ok(commits
         .iter()
         .map(|c| {
             if prod.live.as_deref().is_some_and(|l| has(l, c)) {
@@ -201,6 +213,86 @@ pub fn reach(repo: &std::path::Path, prod: &crate::model::Production, main: &str
                 Reach::Merged
             }
         })
+        .collect())
+}
+
+/// How long a git the board's refresh waits on gets: one that never
+/// answers (dropped ssh, a wedged fsmonitor) would stop the board.
+const ANSWER_WITHIN: Duration = Duration::from_secs(60);
+
+/// git's output, or why not; past ANSWER_WITHIN it is sent TERM, so it drops
+/// its lock files, then KILL. Only for reads and fetches, safe to stop halfway.
+fn git_within(dir: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    let said = format!("git {}", args.join(" "));
+    // In its own group, so stopping it takes git's ssh with it.
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    // Read as it runs, so a big answer can't fill the pipe and stall git.
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = vec![];
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let group = format!("-{}", child.id());
+    let until = Instant::now() + ANSWER_WITHIN;
+    let mut termed = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(e) => return Err(format!("{said}: {e}")),
+        }
+        let now = Instant::now();
+        match termed {
+            None if now >= until => {
+                let _ = Command::new("kill").args(["-TERM", &group]).status();
+                termed = Some(now);
+            }
+            Some(at) if now.duration_since(at) >= Duration::from_secs(5) => {
+                let _ = Command::new("kill").args(["-KILL", &group]).status();
+                let _ = child.wait();
+                break None;
+            }
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    match status {
+        _ if termed.is_some() => Err(format!("{said} gave no answer in {}s", ANSWER_WITHIN.as_secs())),
+        Some(s) if s.success() => Ok(String::from_utf8_lossy(&out).into_owned()),
+        _ => Err(format!("{said}: {}", String::from_utf8_lossy(&err).trim())),
+    }
+}
+
+/// For each (commit, target branch), whether the commit is on origin's
+/// target. A target lacking one of its commits here is fetched once first,
+/// since a push after the last fetch leaves one, so false means off it.
+pub fn on_targets(repo: &std::path::Path, pairs: &[(&str, &str)]) -> Vec<bool> {
+    let mut stale: Vec<&str> = pairs.iter().filter(|(c, _)| !have(&[c])).map(|(_, t)| *t).collect();
+    stale.sort();
+    stale.dedup();
+    for t in stale {
+        let mirror = format!("+refs/heads/{t}:refs/remotes/origin/{t}");
+        let _ = git_within(repo, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", &mirror]);
+    }
+    pairs
+        .iter()
+        .map(|(c, t)| git_in(repo, &["merge-base", "--is-ancestor", c, &format!("refs/remotes/origin/{t}")]).is_ok())
         .collect()
 }
 
@@ -211,17 +303,17 @@ pub fn reach(repo: &std::path::Path, prod: &crate::model::Production, main: &str
 pub fn forward(repo: &std::path::Path, main: &str) {
     let theirs = format!("refs/remotes/origin/{main}");
     let mirror = format!("+refs/heads/{main}:{theirs}");
-    if git_in(repo, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", &mirror]).is_err() {
+    if git_within(repo, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", &mirror]).is_err() {
         return;
     }
     // Both refuse anything but a fast-forward; fetch also refuses a main
     // being rebased or bisected anywhere.
     match checkout_of(repo, main) {
         None => {
-            let _ = git_in(repo, &["fetch", "--quiet", "--no-write-fetch-head", ".", &format!("{theirs}:refs/heads/{main}")]);
+            let _ = git_within(repo, &["fetch", "--quiet", "--no-write-fetch-head", ".", &format!("{theirs}:refs/heads/{main}")]);
         }
         Some(wt) => {
-            let changed = git_in(&wt, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]);
+            let changed = git_within(&wt, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]);
             if changed.is_ok_and(|c| c.is_empty()) {
                 let _ = git_in(&wt, &["merge", "--quiet", "--ff-only", &theirs]);
             }
@@ -233,15 +325,16 @@ pub fn forward(repo: &std::path::Path, main: &str) {
 /// commits it still has: it sat on that MR and hasn't been rebased past it.
 /// Only a merge that left those commits off origin's `main`, as a squash
 /// does, counts; after a merge commit main has them too and there is
-/// nothing to leave out. None where it has none, or a commit isn't here.
+/// nothing to leave out. None where it has none, or a head isn't here.
 pub fn carries(repo: &std::path::Path, main: &str, merged: &[(u64, &str)], heads: &[&str]) -> Vec<Option<u64>> {
-    // Fails too for a commit that isn't here.
-    let within = |a: &str, b: &str| !a.is_empty() && git_in(repo, &["merge-base", "--is-ancestor", a, b]).is_ok();
     let theirs = format!("refs/remotes/origin/{main}");
-    let off: Vec<&(u64, &str)> = merged.iter().filter(|(_, h)| !within(h, &theirs)).collect();
     heads
         .iter()
-        .map(|&h| off.iter().find(|(_, m)| within(m, h)).map(|(i, _)| *i))
+        .map(|&h| {
+            // One call a head, as `merged` is twenty long.
+            let off_main = git_in(repo, &["rev-list", h, "--not", &theirs]).unwrap_or_default();
+            merged.iter().find(|(_, m)| off_main.lines().any(|c| c == *m)).map(|(i, _)| *i)
+        })
         .collect()
 }
 
@@ -346,6 +439,10 @@ pub fn sides(base: &str, head: &str) -> Result<crate::review::Sides, String> {
     })
 }
 
+/// ssh for git, giving up on a connection dead for a minute. Without it, one
+/// the laptop slept through hangs its fetch, and every rebase behind it.
+const SSH: &str = "ssh -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4";
+
 /// One git command's output; stdin is fed from another thread so a big
 /// answer can't wedge the pipe.
 fn git_bytes(args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Result<Vec<u8>, String> {
@@ -353,6 +450,7 @@ fn git_bytes(args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Result<Vec<u8>
     // git that is halfway through rewriting the review checkout.
     let mut child = Command::new("git")
         .args(args)
+        .env("GIT_SSH_COMMAND", std::env::var("GIT_SSH_COMMAND").unwrap_or_else(|_| SSH.into()))
         .envs(env.iter().copied())
         .process_group(0)
         .stdin(Stdio::piped())
@@ -408,11 +506,16 @@ mod tests {
         sh(&d, &format!("git clone -q -b main origin other && cd other && {g} commit -q --allow-empty -m two && {g} commit -q --allow-empty -m three && {g} commit -q --allow-empty -m four && git push -q origin main"));
         let at = |n: u8| sh(&d.join("other"), &format!("git rev-parse HEAD~{n}"));
         let (two, three, four) = (at(2), at(1), at(0));
+        // A code freeze: production runs a release branch cut at two, with a
+        // hotfix main never gets.
+        sh(&d, &format!("cd other && git switch -q -c release HEAD~2 && {g} commit -q --allow-empty -m hotfix && git push -q origin release"));
+        let hotfix = sh(&d.join("other"), "git rev-parse HEAD");
         let prod = Production {
-            live: Some(two.clone()),
+            branch: "release".into(),
+            live: Some(hotfix),
             deploying: vec![three.clone()],
         };
-        let got = reach(&d.join("repo"), &prod, "main", &[&two, &three, &four]);
+        let got = reach(&d.join("repo"), &prod, "main", &[&two, &three, &four]).unwrap();
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(got, [Reach::Live, Reach::Deploying, Reach::Merged]);
     }

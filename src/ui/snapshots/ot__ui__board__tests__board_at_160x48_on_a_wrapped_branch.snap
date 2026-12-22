@@ -6,25 +6,26 @@ expression: "frame(160, 48, |b, v| v.step(b, 5))"
 
    main
     │
-    ├─ ● parser-cleanup                                                       rebase it                                                                    !101
-    │  └─ ● parser-errors                                                     rebasing…                                                                    !102
-    │     └─ · parser-ab                                                      draft                                                                        !103
-    ├─ ● cache-keys                                                           pipeline broke                                                               !104
-    ├─ ● retry-budget                                                         merge it                                                                     !105
-  ▌ ├─ ● a-branch-name-long-enough-that-it-has-to-wrap-under-its-own-column   answer 3 threads                                                             !106
-    ├─ ◐ warm-cache                                                           running                                                                      !107
-    ├─ ○ quiet-but-sent                                                       in review                                                                    !108
-    ├─ ◐ lands-itself                                                         merges itself                                                                !109
+    ├─ ● Split the parser's error paths from its happy path so each reads alone                     !101  rebase it
+    │  └─ ● Parser errors                                                                           !102  rebasing…
+    │     └─ · Parser ab                                                                            !103  draft
+    ├─ ● Cache keys                                                                                 !104  pipeline broke
+    ├─ ● Retry budget                                                                               !105  merge it
+  ▌ ├─ ● A branch name long enough that it has to wrap under its own column                         !106  answer 3 threads
+    ├─ ◐ Warm cache                                                                                 !107  running
+    ├─ ○ Quiet but sent                                                                             !108  in review
+    ├─ ◐ Lands itself                                                                               !109  merges itself
     │
-    ├─ ● alex/route-table                                                     review it                                                                    !201
-    ├─ ✓ kim/flag-cleanup                                                     you approved                                                                 !202
-    │  └─ ● kim/flag-cleanup-two                                              review it                                                                    !203
+    │  review
+    ├─ ● Route table                                                                                !201  review it
+    ├─ ✓ Flag cleanup                                                                               !202  you approved
+    │  └─ ● Flag cleanup two                                                                        !203  review it
     │
-    └─ ◆ sam/scratch                                                          you are here
+    └─ ◆ sam/scratch                                                                                      you are here
 
    claude
-    ◐ A fresh board                                                           working                                                                        1m
-    ○ Why the parser's error paths read better apart                          waiting on you                                                                25m
+    ◐ A fresh board  The fetcher is fine. One note on the writer.                                     1m  working
+    ○ Why the parser's error paths read better apart  The errors module is done; the tests…          25m  idle
 
     ▸ 3 not sent
 
@@ -43,10 +44,9 @@ expression: "frame(160, 48, |b, v| v.step(b, 5))"
 
 
 
-
-
  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  Change 106                                                                                                                                               !106
+  A branch name long enough that it has to wrap under its own column                                                                                       !106
   ● answer 3 threads  ·  pipeline passed  ·  3 open threads  ·  waiting on kim  ·  +12 −3 in 2 files
+
  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  enter open  y link  w web  T tour  m merge  b rebase  N pipeline  L land  a reviewers  c cc  X close                                                   ? keys
+  enter open  ␣ menu                                                                                                                                     ? keys
