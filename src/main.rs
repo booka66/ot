@@ -1020,7 +1020,8 @@ impl App {
             format!("as of {}", t.strftime("%H:%M"))
         });
         let fetching = self.fetching.then(|| "asking GitLab…".to_string());
-        at.into_iter().chain(fetching).collect::<Vec<_>>().join("  ·  ")
+        // The time last, at the right edge, so it holds still as the asking comes and goes.
+        fetching.into_iter().chain(at).collect::<Vec<_>>().join("  ·  ")
     }
 
     /// You looked at the Claudes kept under `keys` just now: idle, they read.
@@ -2660,12 +2661,8 @@ fn fetcher(cfg: Config, gitlab: Shared, tx: Sender<Msg>) -> Sender<()> {
         while asked.recv().is_ok() {
             while asked.try_recv().is_ok() {}
             let yours = cfg.linear_key.clone().map(|key| {
-                let (tx, since) = (tx.clone(), cfg.linear_since);
-                std::thread::spawn(move || {
-                    let answer = linear::tickets(&key, since);
-                    let _ = tx.send(Msg::Tickets(answer.clone()));
-                    answer
-                })
+                let since = cfg.linear_since;
+                std::thread::spawn(move || linear::tickets(&key, since))
             });
             let (g, mut snap) = match gitlab.get().and_then(|g| snapshot(&cfg, &g).map(|s| (g, s))) {
                 Ok(answer) => answer,
@@ -2682,18 +2679,14 @@ fn fetcher(cfg: Config, gitlab: Shared, tx: Sender<Msg>) -> Sender<()> {
                 let ids = agent_ticket_ids(&cfg, &snap);
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    let Ok(mut tickets) = yours.join().unwrap() else { return };
-                    let ids: Vec<String> = ids.into_iter().filter(|id| tickets.iter().all(|t| !t.id.eq_ignore_ascii_case(id))).collect();
-                    match linear::by_id(&key, &ids) {
-                        Ok(theirs) if !theirs.is_empty() => {
-                            tickets.extend(theirs);
-                            let _ = tx.send(Msg::Tickets(Ok(tickets)));
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            let _ = tx.send(Msg::Tickets(Err(e)));
-                        }
-                    }
+                    // Sent once, whole: yours alone first would take the agents' tickets
+                    // off the board for a moment at every refresh.
+                    let all = yours.join().unwrap().and_then(|mut tickets| {
+                        let ids: Vec<String> = ids.into_iter().filter(|id| tickets.iter().all(|t| !t.id.eq_ignore_ascii_case(id))).collect();
+                        tickets.extend(linear::by_id(&key, &ids)?);
+                        Ok(tickets)
+                    });
+                    let _ = tx.send(Msg::Tickets(all));
                 });
             }
             let filled = fill(&cfg, &g, &mut snap).map(|()| snap.mrs.clone());
